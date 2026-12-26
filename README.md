@@ -155,11 +155,29 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
+| `DESKTOP_AUDIT_LOG` | off | Path of a journal of actions, see below |
 
 The screenshot caps exist because Claude's vision silently shrinks bigger images, and then every
 click lands in the wrong place. Portrait and stacked monitors hit this first. Opus 4.7 and newer
 accept larger images, so there you can raise the caps for sharper screenshots, for example
 `DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` with a larger `DESKTOP_SHOT_WIDTH`.
+
+### Journal of actions
+
+`DESKTOP_AUDIT_LOG=/path/log.jsonl` writes one JSON line per tool call and per batch step: time, session, number,
+tool, app, element role, `ok` or an error code, duration, changed area, `batch_id`. The file is readable by you
+only (`0600`) and is rotated at `DESKTOP_AUDIT_MAX_MB` (5): `log.jsonl.1` to `.3` are kept.
+
+- **Never written:** typed text, field values, clipboard contents, search queries, recognized text, raw error texts.
+  Instead of a text there is its length (`"text_len": 12`); keys that could spell a word are `?`.
+- `DESKTOP_AUDIT_TITLES=1` adds window titles and element names: they can be personal (a document, a chat).
+- `DESKTOP_AUDIT_SHOTS=1` keeps a picture before and after each action in `log.jsonl.shots/`, the last 200. **They show
+  everything that was on the screen**, including what was typed. Not taken where a capture is slow (portal, spectacle).
+- The app of a mouse click is the window under the pointer; where several overlap it is the active one, or empty.
+- A call that the client's arguments check or a cancellation stopped before it began leaves no record.
+- If the journal cannot be written, the action still happens and `doctor` says how many records were lost.
+
+`desktop-control report log.jsonl` sums it up: calls, failures and times per tool, error codes.
 
 ### The agent's cursor
 

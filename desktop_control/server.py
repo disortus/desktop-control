@@ -21,6 +21,7 @@ import math
 import os
 import re
 import signal
+import sys
 import threading
 import time
 import types
@@ -41,6 +42,7 @@ from .a11y import sanitize
 from .agent_cursor import AgentCursor
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
+from .journal import Journal, report
 
 SHOT_WIDTH = int(os.environ.get("DESKTOP_SHOT_WIDTH", "1366"))
 # Claude's vision downsizes images whose long side exceeds ~1568 px, which would silently break
@@ -82,6 +84,7 @@ mcp = FastMCP(
     ),
 )
 
+JOURNAL = Journal()  # the journal of actions: off unless DESKTOP_AUDIT_LOG is set
 CURSOR = AgentCursor()  # the visible agent cursor: off unless DESKTOP_CURSOR=1
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
@@ -159,8 +162,14 @@ def tool(annotations: ToolAnnotations):
     docstring (tests and batch call it directly). Every call, read-only ones too, is noted for the
     takeover guard: the task counts as ongoing while tool calls keep coming."""
     def deco(fn):
+        names = list(inspect.signature(fn).parameters)
+
         @functools.wraps(fn)
         def call(*args, **kwargs):
+            with JOURNAL.call(fn.__name__, {**dict(zip(names, args)), **kwargs}):
+                return run(*args, **kwargs)
+
+        def run(*args, **kwargs):
             note_call()
             if CURSOR.on:  # it must know the display before the first action
                 with contextlib.suppress(Exception):  # the tool itself says what is wrong with the backend
@@ -552,16 +561,20 @@ def expect_active(w: dict) -> None:
 
 
 @unseen
-def before(kind: str = "click", window: str = "") -> None:
+def before(kind: str = "click", window: str = "", point: tuple[int, int] | None = None) -> None:
     """Start of an action: check for a human takeover, bring the keyboard target `window` forward
     (before the frames: a window switch must not pass for the effect of the typing) and take the before-frame(s) the settle
     wait compares with. Outside batch two frames NOISE_GAP apart: cells that already change
     between them (video, spinner, clock) are ignored afterwards. A batch click takes none (it
-    only waits for quiet afterwards)."""
+    only waits for quiet afterwards). point: where the mouse will act (for the journal)."""
     guard()
     if not _state["batch"] or _state["wins"] is None:  # a batch looks once at its start, then after each step
         late_window_news()
     input_target(window)
+    if JOURNAL.on:
+        JOURNAL.begin(backend(), _state["wins"], point and real(*point))
+        if cheap_frames():
+            JOURNAL.shot("before", grab_view)
     _state["kind"], _state["before"], _state["noise"] = kind, None, None
     if settle_profile(kind).skip_first or not cheap_frames():
         return
@@ -625,13 +638,17 @@ def change_note(r: S.Result | None) -> str:
     if not r.changed:
         return " (screen did not change: check whether it worked)"
     note = "" if r.settled else " (screen still changing: animation or loading)"
-    if r.bbox:
-        v = view()
-        bx0, by0, bx1, by1 = r.bbox
-        x0, y0 = to_shot(v, v["left"] + bx0, v["top"] + by0)
-        x1, y1 = to_shot(v, v["left"] + bx1, v["top"] + by1)
-        note += f", changed area ({x0},{y0})-({x1},{y1})"
+    if area := changed_area(r):
+        note += ", changed area ({},{})-({},{})".format(*area)
     return note
+
+
+def changed_area(r: S.Result) -> tuple[int, int, int, int] | None:
+    """The changed rectangle (x0, y0, x1, y1) in screenshot coordinates."""
+    if not r.bbox:
+        return None
+    v, (x0, y0, x1, y1) = view(), r.bbox
+    return *to_shot(v, v["left"] + x0, v["top"] + y0), *to_shot(v, v["left"] + x1, v["top"] + y1)
 
 
 def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
@@ -643,6 +660,10 @@ def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
     _state["tree"] = None
     r = settle(settle_profile(_state["kind"] or "click"))
     img = r.frame if r is not None else None
+    if judge and r is not None:
+        JOURNAL.change(r.changed, changed_area(r) if r.changed else None)
+    if cheap_frames():
+        JOURNAL.shot("after", lambda: img or grab_view())
     if _state["batch"]:
         look = False
     elif judge:
@@ -671,6 +692,12 @@ def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
 # ---------------- windows ----------------
 
 def find_window(query: str) -> dict:
+    w = match_window(query)
+    JOURNAL.target(w)
+    return w
+
+
+def match_window(query: str) -> dict:
     ws = backend().windows()
     if not query:
         for w in ws:
@@ -813,8 +840,12 @@ def the_target(index: int | None, query: str, role: str, window: str, ocr: bool 
     """The element an action works on, and its window: number `index` of the last list, or the only one
     that matches query (in the name, or the label of a field without one: exactly, else a part of it) and
     role right now. field: only fields count. ocr: the screen text may be read if the tree has no match."""
-    if index is not None:
-        return tree_item(index)
+    it, w = tree_item(index) if index is not None else search_target(query, role, window, ocr, field)
+    JOURNAL.target(w, it)
+    return it, w
+
+
+def search_target(query: str, role: str, window: str, ocr: bool, field: bool) -> tuple[dict, dict]:
     w = find_window(window)
     what = " ".join(x for x in ("field" if field else "element", role, f'"{query}"' if query else "") if x)
 
@@ -1052,7 +1083,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
     bad = [m for m in mods if m not in K.MODIFIERS]
     if bad:
         raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
-    before()
+    before(point=(x, y))
     clicks = max(1, min(clicks, 3))
     backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
     return after(look, f"clicked {button}×{clicks} at {x},{y}", marks)
@@ -1062,7 +1093,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
 def move_mouse(x: int, y: int, look: bool = False):
     """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
     check_xy((x, y))
-    before()
+    before(point=(x, y))
     backend().move(*real(x, y))
     return after(look, f"cursor at {x},{y}")
 
@@ -1071,7 +1102,7 @@ def move_mouse(x: int, y: int, look: bool = False):
 def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     """Drag with the left button held from (x0, y0) to (x1, y1)."""
     check_xy((x0, y0), (x1, y1))
-    before("drag")
+    before("drag", point=(x0, y0))
     a, b = real(x0, y0), real(x1, y1)
     be = backend()
     be.move(*a)
@@ -1092,7 +1123,7 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
     check_xy((x, y))
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
-    before("scroll")
+    before("scroll", point=(x, y))
     amount = max(1, min(amount, 30))
     backend().scroll(*real(x, y), direction, amount)
     return after(look, f"scrolled {direction}×{amount} at {x},{y}", marks)
@@ -1832,34 +1863,37 @@ def batch(actions: list[dict], look: bool = True):
             a = dict(a)
             name = a.pop("tool", None)
             if cancelled():
+                JOURNAL.fail("cancelled")
                 log.append(f"{n}. cancelled by the client, the remaining steps were not run")
                 break
             try:
                 if name in BATCH_WAITS:
-                    left, t0 = MAX_BATCH_WAITS - waited, _wait_clock()
-                    want = float(a.get("seconds", 1) if name == "wait" else a.get("timeout", 5.0))
-                    spent = f"the {MAX_BATCH_WAITS:g} s a batch may wait are used up"
-                    if left <= 0 or (name == "wait" and want > left):
-                        raise BackendError(spent)
-                    if name == "wait":
-                        nap(want)
-                        waited += want
-                        log.append(f"{n}. wait {a.get('seconds', 1)} s")
+                    with JOURNAL.call(name, a):
+                        left, t0 = MAX_BATCH_WAITS - waited, _wait_clock()
+                        want = float(a.get("seconds", 1) if name == "wait" else a.get("timeout", 5.0))
+                        spent = f"the {MAX_BATCH_WAITS:g} s a batch may wait are used up"
+                        if left <= 0 or (name == "wait" and want > left):
+                            raise BackendError(spent)
+                        if name == "wait":
+                            nap(want)
+                            waited += want
+                            log.append(f"{n}. wait {a.get('seconds', 1)} s")
+                            continue
+                        a.pop("look", None)
+                        ok, text = wait_look(**{**a, "timeout": min(want, left)})
+                        _state["tree"] = None  # its numbers are not for this batch and expire with it
+                        waited += max(0.0, _wait_clock() - t0)
+                        if not ok:
+                            raise BackendError(text.splitlines()[0] + (f"; {spent}" if want > left else ""))
+                        log.append(f"{n}. wait_for: {text.splitlines()[0]}")
                         continue
-                    a.pop("look", None)
-                    ok, text = wait_look(**{**a, "timeout": min(want, left)})
-                    _state["tree"] = None  # its numbers are not for this batch and expire with it
-                    waited += max(0.0, _wait_clock() - t0)
-                    if not ok:
-                        raise BackendError(text.splitlines()[0] + (f"; {spent}" if want > left else ""))
-                    log.append(f"{n}. wait_for: {text.splitlines()[0]}")
-                    continue
                 fn = BATCHABLE.get(name)
                 if fn is None:
                     raise BackendError(f"not allowed in batch: {name}")
                 a.pop("look", None)
                 log.append(f"{n}. {fn(**a)}")
             except Exception as e:
+                JOURNAL.fail(e)
                 log.append(f"{n}. ERROR in {name}: {e}. The remaining steps were skipped.")
                 break
     finally:
@@ -1900,7 +1934,10 @@ def wait_for(text: str = "", role: str = "", window: str = "", timeout: float = 
     matches, ready for ui_click, or "not found". gone=True waits until it disappears instead (a
     spinner, a "Saving..." label); "was not present" means it was never seen. Stops if the human
     takes over."""
-    return wait_look(text, role, window, timeout, x0, y0, x1, y1, gone)[1]
+    ok, reply = wait_look(text, role, window, timeout, x0, y0, x1, y1, gone)
+    if not ok:
+        JOURNAL.fail(BackendError(reply))
+    return reply
 
 
 def check_wait_for(text: str, role: str, timeout: float) -> None:
@@ -2137,7 +2174,7 @@ def doctor() -> str:
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
-    rows += ocr_rows() + CURSOR.doctor()
+    rows += ocr_rows() + CURSOR.doctor() + JOURNAL.doctor()
     return "\n".join([about()] + [f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows])
 
 
@@ -2217,6 +2254,8 @@ def install_shutdown_handlers() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["report"]:
+        raise SystemExit(report(sys.argv[2:]))
     install_shutdown_handlers()
     mcp.run()
 
