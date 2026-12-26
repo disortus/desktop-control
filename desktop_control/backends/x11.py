@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import functools
 import os
 import re
 import shutil
@@ -276,6 +277,20 @@ class InputClock:
 
 def _device_idle_reader():
     """idle_ms() by InputClock; None where the X server has no counters of single devices."""
+    look = _device_looker(os.environ.get("DISPLAY", ""))
+    if look is None:
+        return None
+    clock = InputClock()
+
+    def idle_ms() -> int | None:
+        seen = look()
+        return None if seen is None else clock.idle(*seen)
+    return idle_ms if idle_ms() is not None else None
+
+
+@functools.lru_cache(maxsize=None)
+def _device_looker(display: str):
+    """What reads the counters, over one connection for the whole process: the X server takes 256 clients in all."""
     try:
         x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
         ext = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xext") or "libXext.so.6")
@@ -311,19 +326,14 @@ def _device_idle_reader():
                 return None if now is None or len(devices) < 4 else (now, devices)
             finally:
                 ext.XSyncFreeSystemCounterList(found)
-        clock = InputClock()
-
-        def idle_ms() -> int | None:
-            seen = look()
-            return None if seen is None else clock.idle(*seen)
-        return idle_ms if idle_ms() is not None else None
+        return look
     except (OSError, AttributeError):
         return None
 
 
 def _idle_reader():
     """How long nobody has used mouse or keyboard, in ms; by device if possible, else the common idle clock."""
-    common, single = _common_idle_reader(), _device_idle_reader()
+    common, single = _common_idle_reader(os.environ.get("DISPLAY", "")), _device_idle_reader()
     if single is None:
         return common
 
@@ -333,7 +343,8 @@ def _idle_reader():
     return idle_ms
 
 
-def _common_idle_reader():
+@functools.lru_cache(maxsize=None)
+def _common_idle_reader(display: str):
     try:
         x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
         xss = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xss") or "libXss.so.1")

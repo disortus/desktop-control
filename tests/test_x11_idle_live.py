@@ -1,6 +1,7 @@
 """Live: a program that puts off the screen saver (Chrome at its start, video players) is not the human."""
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -59,3 +60,15 @@ def test_input_before_the_put_off_is_seen_if_we_looked(be):
     time.sleep(0.1)
     with pytest.raises(BackendError, match="human touched"):
         server.guard()
+
+
+def test_new_backends_open_no_more_connections(be):
+    """An X server takes 256 clients in all."""
+    from desktop_control.backends import x11
+
+    def open_files():
+        return len(os.listdir("/proc/self/fd"))
+    x11._idle_reader()
+    before = open_files()
+    readers = [x11._idle_reader() for _ in range(10)]
+    assert all(r() is not None for r in readers) and open_files() == before
