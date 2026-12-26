@@ -504,7 +504,7 @@ def guard(waiting: bool = False) -> None:
     else:
         touched = pointer_moved()
     if touched:
-        taken_over()
+        taken_over(f"last input of any kind {idle} ms ago, ours {since * 1000:.0f} ms ago" if idle is not None else "the pointer moved")
 
 
 def pointer_moved() -> bool:
@@ -518,7 +518,9 @@ def pointer_moved() -> bool:
         return False
 
 
-def taken_over() -> typing.NoReturn:
+def taken_over(why: str = "the pointer moved") -> typing.NoReturn:
+    """why goes to the server's log: the numbers tell a real takeover from a false one."""
+    print(f"desktop-control: paused: {why}", file=sys.stderr)
     _state["paused"] = True
     raise BackendError("Paused: the human touched the mouse or keyboard. Ask them, then call resume.")
 
