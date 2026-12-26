@@ -1,5 +1,7 @@
 """Pure helpers shared by accessibility backends (stdlib only: atspi.py imports this
 under the system python)."""
+import re
+import unicodedata
 
 
 def matcher(query, role):
@@ -27,5 +29,30 @@ _UNSAFE = {"Cc", "Zl", "Zp"}  # control chars (\n, \r, \t, ESC, \x85...), U+2028
 def sanitize(text, cap=200):
     """Untrusted UI text (window titles, element names) -> one line: control chars and line or
     paragraph separators become spaces, length capped. A title cannot fake extra rows then."""
-    import unicodedata
     return "".join(" " if unicodedata.category(c) in _UNSAFE else c for c in (text or "")[:cap])
+
+
+# Holders of a page or a list: their name (often made of everything inside) is not a button's.
+DENY_SKIP = {"frame", "window", "dialog", "application", "desktop frame", "panel", "filler", "form", "grouping",
+             "landmark", "table", "tree table", "table row", "list", "list box", "tree", "tool bar", "menu bar", "page tab list",
+             "scroll pane", "internal frame", "entry", "password text", "spin button"}
+
+
+def plain_name(s):
+    """A name for comparison: no case, invisible characters, extra spaces or "..." around it."""
+    s = "".join(c for c in unicodedata.normalize("NFKC", s or "") if unicodedata.category(c) != "Cf")
+    return " ".join(s.casefold().split()).strip(". ")
+
+
+def deny_match(names):
+    """Whether an element name is on the list. The whole name counts; * in a rule stands for any text."""
+    rules = [re.compile(".*".join(re.escape(p) for p in plain_name(n).split("*")), re.DOTALL) for n in names]
+
+    def match(name):
+        name = plain_name(name)
+        return bool(name) and any(r.fullmatch(name) for r in rules)
+    return match
+
+
+def deny_item(role, name, match):
+    return role not in DENY_SKIP and not role.startswith("document") and match(name)

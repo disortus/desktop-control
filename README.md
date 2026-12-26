@@ -88,6 +88,8 @@ Protected:
   `& | < > ^ %`.
 - **Cancelling a request** in the client stops `batch` between steps and interrupts `wait`. After
   that, and on SIGTERM/SIGINT, every held mouse button and modifier is released.
+- **Buttons you name** in `DESKTOP_DENY_BUTTONS` are not pressed. This guards against mistakes only, see
+  [its limits](#buttons-the-agent-must-not-press).
 - Tools carry MCP annotations: screenshots are read-only, clicks are destructive.
 
 Not protected:
@@ -154,12 +156,34 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_SYSTEM_PYTHON` | `/usr/bin/python3` | Python that has `pyatspi` (the distro one) |
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
+| `DESKTOP_DENY_BUTTONS` | empty | Buttons the agent must not press, see [below](#buttons-the-agent-must-not-press) |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 
 The screenshot caps exist because Claude's vision silently shrinks bigger images, and then every
 click lands in the wrong place. Portrait and stacked monitors hit this first. Opus 4.7 and newer
 accept larger images, so there you can raise the caps for sharper screenshots, for example
 `DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` with a larger `DESKTOP_SHOT_WIDTH`.
+
+### Buttons the agent must not press
+
+`DESKTOP_DENY_BUTTONS=Применить,Удалить,Отправить` lets the agent fill in a form but not press the final button.
+**It is a safety net against mistakes, not full protection.** An icon button without a name, a keyboard shortcut of the
+site (`ctrl+Enter` in a multi-line editor, access keys) or autosave gets around it.
+
+- The whole name counts, without case, extra spaces and "...": `Применить` does not deny "Применить фильтр". For a part
+  of the name write `*Применить*`.
+- Checked before `ui_click`, `click`, `drag` (both ends), clicks on OCR text, and in every step of `batch`. The answer is
+  `blocked by DESKTOP_DENY_BUTTONS: "Применить"`.
+- Where the accessibility tree says nothing about a point, OCR reads the text around it. Without OCR such clicks are refused.
+- Return in any spelling (`Enter`, `KP_Enter`, `ctrl+Return`, `ctrl+m`, `ctrl+j`...) and space are refused on such a button and
+  when the focus is not known (this includes terminals without an accessibility tree). In a single-line field Return and
+  `enter=True` are refused while the window has a denied button, because Enter can send the form; that includes the
+  browser's address bar. A line break in `type_text` that goes out as a key counts as Return.
+- In browsers and Electron apps `F12` and `ctrl+shift+I/J/C/K` are refused: code in the console can press any button.
+- The list is read at the start; no tool can change it. `doctor` shows it.
+- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, 0.5-0.8 s for the first click that
+  needs OCR. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
+- Checked in Chrome and GTK 3 on X11. On Wayland, Windows and macOS it is tested with mocks only.
 
 ### The agent's cursor
 

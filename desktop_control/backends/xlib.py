@@ -280,6 +280,18 @@ class XDisplay:
                 return None
         return ax.value, ay.value, int(gw.value), int(gh.value)
 
+    def windows_at(self, x: int, y: int) -> list[int]:
+        """The windows a click at root (x, y) goes through, outermost first; the root itself is left out.
+        The X server answers, so stacking and windows that let the pointer through are accounted for."""
+        chain, w = [], self.root
+        ax, ay, child = c_int(), c_int(), Window()
+        with self.lock:
+            while len(chain) < 50 and self.x11.XTranslateCoordinates(self.dpy, self.root, w, x, y, byref(ax), byref(ay),
+                                                                     byref(child)) and child.value:
+                w = int(child.value)
+                chain.append(w)
+        return chain
+
     def root_size(self) -> tuple[int, int] | None:
         g = self.geometry(self.root)
         return (g[2], g[3]) if g else None

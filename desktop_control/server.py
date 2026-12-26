@@ -41,6 +41,7 @@ from .a11y import sanitize
 from .agent_cursor import AgentCursor
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
+from .deny_buttons import Blocked, DenyButtons
 
 SHOT_WIDTH = int(os.environ.get("DESKTOP_SHOT_WIDTH", "1366"))
 # Claude's vision downsizes images whose long side exceeds ~1568 px, which would silently break
@@ -83,6 +84,7 @@ mcp = FastMCP(
 )
 
 CURSOR = AgentCursor()  # the visible agent cursor: off unless DESKTOP_CURSOR=1
+DENY = DenyButtons()  # DESKTOP_DENY_BUTTONS, read once: no tool can change it
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
@@ -1037,6 +1039,31 @@ def cursor_position() -> str:
     return f"{x},{y}"
 
 
+# ================= the only ways to a click, a key and text (DESKTOP_DENY_BUTTONS) =================
+
+def mouse_click(x: int, y: int, **how) -> None:
+    """backend().click at a real pixel."""
+    if DENY.on:
+        DENY.point(backend(), x, y)
+    backend().click(x, y, **how)
+
+
+def press(combos: list[str]) -> None:
+    """backend().keys"""
+    if DENY.on:
+        DENY.press(backend(), combos, lambda: _state["t_act"], acted, check_cancel)
+    else:
+        backend().keys(combos)
+
+
+def type_here(text: str, enter: bool = False) -> None:
+    """backend().type_text. enter: a Return follows, so one that is denied is refused before any text."""
+    if DENY.on:
+        DENY.text(backend(), text, enter, lambda: _state["t_act"], acted, check_cancel)
+    else:
+        backend().type_text(text)
+
+
 # ================= tools: mouse =================
 
 @tool(ACT)
@@ -1054,7 +1081,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
         raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
     before()
     clicks = max(1, min(clicks, 3))
-    backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
+    mouse_click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
     return after(look, f"clicked {button}×{clicks} at {x},{y}", marks)
 
 
@@ -1074,6 +1101,9 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     before("drag")
     a, b = real(x0, y0), real(x1, y1)
     be = backend()
+    if DENY.on:
+        DENY.point(be, *a)
+        DENY.point(be, *b)
     be.move(*a)
     be.button("left", True)
     try:
@@ -1116,15 +1146,17 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     check_html(html)
     before("type_text", window)
     if html:
+        if DENY.on and enter:
+            DENY.focus(backend(), "return")
         note, ok = paste_html_here(html, text)
         if enter:
             note += press_enter_if(ok)
         return after(look, f"pasted HTML, {note}", marks)
     with clip_notes() as notes:
-        backend().type_text(text)
+        type_here(text, enter)
     if enter:
         time.sleep(0.15)
-        backend().keys(["Return"])
+        press(["Return"])
     return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else "") + "".join(notes), marks)
 
 
@@ -1138,11 +1170,14 @@ def acted() -> None:
         _state["last_pos"] = None
 
 
-def press_enter_if(ok: bool) -> str:
+def press_enter_if(ok: bool, pause: float = 0.15) -> str:
     if not ok:
         return "; Enter was NOT pressed because the result is not verified"
-    time.sleep(0.15)
-    backend().keys(["Return"])
+    time.sleep(pause)
+    try:
+        press(["Return"])
+    except Blocked as e:
+        return f"; Enter was NOT pressed: {e}"
     return " + Enter"
 
 
@@ -1261,7 +1296,7 @@ def take_field(w: dict, it: dict, nothing: str, terminal: str, multiline: bool =
             raise BackendError(f"the field is scrolled out of the window and did not take focus: {nothing}")
         guard()
         check_cancel()
-        be.click(x, y)
+        mouse_click(x, y)
         acted()
         for _ in range(10):  # the tree learns about the click a moment later
             time.sleep(0.05)
@@ -1292,7 +1327,7 @@ def select_all(confirm) -> None:
     """ctrl+a in the field that holds the focus, which must still have it afterwards."""
     hold_focus(confirm)
     be = backend()
-    be.keys(["cmd+a" if be.name == "macos" else "ctrl+a"])
+    press(["cmd+a" if be.name == "macos" else "ctrl+a"])
     acted()
     hold_focus(confirm)
 
@@ -1340,9 +1375,9 @@ def set_field_keys(w: dict, it: dict, text: str, enter: bool) -> str:
     select_all(confirm)
     with clip_notes() as notes:
         if text:
-            backend().type_text(text)
+            type_here(text)
         else:
-            backend().keys(["BackSpace"])
+            press(["BackSpace"])
     acted()
     end = time.monotonic() + READBACK
     for _ in range(20):
@@ -1395,7 +1430,7 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks
     except ValueError as e:
         raise BackendError(str(e))
     before("key", window)
-    backend().keys(combos * repeat)
+    press(combos * repeat)
     return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""), marks)
 
 
@@ -1548,11 +1583,15 @@ def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, lo
     if it.get("ocr"):  # OCR boxes are screen pixels read just now: no window to bring forward
         if it.get("w", 0) <= 0:
             raise BackendError("the element has no visible area to click with the mouse")
-        backend().click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2, button=button, clicks=clicks)
+        if DENY.on and DENY.match(it["name"]):
+            raise Blocked(it["name"])
+        mouse_click(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2, button=button, clicks=clicks)
         return after(look, f'clicked{how} on text "{it["name"]}"', marks)
+    if DENY.on:  # the mouse checks the point as well
+        DENY.element(backend(), w, it)
     if how:
         box = mouse_box(w, it)
-        backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2, button=button, clicks=clicks)
+        mouse_click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2, button=button, clicks=clicks)
         return after(look, f'clicked{how} on "{it["name"]}"', marks)
     r = backend().a11y_act(w, it)
     if r.get("error") == "stale":
@@ -1562,7 +1601,7 @@ def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, lo
     if r.get("ok"):
         return after(look, f'"{it["name"]}": performed {r.get("action", "action")}', marks)
     box = mouse_box(w, it, r if r.get("w", 0) > 0 else None)
-    backend().click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
+    mouse_click(box["x"] + box["w"] // 2, box["y"] + box["h"] // 2)
     return after(look, f'"{name_of(it)}": mouse click', marks)
 
 
@@ -1658,9 +1697,7 @@ def set_field(w: dict, it: dict, text: str, html: str = "", enter: bool = False)
             except BackendError as e:
                 f = {"ok": False, "error": str(e)}
             if f.get("ok") is True:
-                time.sleep(0.1)
-                backend().keys(["Return"])
-                note += " + Enter"
+                note += press_enter_if(True, 0.1)
             else:
                 why = f.get("error") or "the field did not confirm focus"
                 note += f"; Enter was NOT pressed: {why} (click the field, then key Return)"
@@ -2137,7 +2174,7 @@ def doctor() -> str:
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
-    rows += ocr_rows() + CURSOR.doctor()
+    rows += ocr_rows() + CURSOR.doctor() + DENY.doctor()
     return "\n".join([about()] + [f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows])
 
 

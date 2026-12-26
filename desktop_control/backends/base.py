@@ -30,6 +30,8 @@ from abc import ABC, abstractmethod
 
 from PIL import Image
 
+from ..a11y import deny_item, deny_match, plain_name
+
 
 class BackendError(RuntimeError):
     """A readable failure to report to the model (Russian or English text is fine)."""
@@ -168,6 +170,40 @@ class Backend(ABC):
         "value", "rows": [[cell text]], "secret": bool, "multiline": bool, "truncated": bool}, or {"error":
         "stale"|"no focused field"|text}. The value of a secret field is never returned."""
         raise BackendError(f"{self.name}: reading a field is not supported")
+
+    # ---- DESKTOP_DENY_BUTTONS (deny_buttons.py); not used while the list is empty ----
+    types_newlines: bool = True
+    """type_text sends line breaks, tabs and maybe spaces as keys (False: it pastes the text whole,
+    except the final Return in a terminal)."""
+
+    def windows_at(self, x: int, y: int) -> list[dict]:
+        """The window a click at (x, y) goes to; all that may get it when the order is not known;
+        [] when there is none or it cannot be told."""
+        here = [w for w in self.windows() if not w.get("hidden")
+                and w["x"] <= x < w["x"] + w["w"] and w["y"] <= y < w["y"] + w["h"]]
+        here.sort(key=lambda w: not w.get("active"))
+        if len(here) > 1 and here[0].get("active") and self.covering(here[0]) == []:
+            return here[:1]
+        return here
+
+    def deny_scan(self, window: dict, names, point: tuple[int, int] | None = None, hidden: bool = False) -> dict:
+        """Read the window once for DESKTOP_DENY_BUTTONS: {"items": elements whose name a11y.deny_match
+        accepts, with bounds; "focus": [{"role", "name", "path", "multiline"}] of what has the keyboard
+        focus, [] = not known; "silent": the tree says nothing about `point`; "truncated": not all of the
+        window was read}. hidden: elements scrolled out of view too, where the backend can."""
+        match, found, cut = deny_match(names), {}, False
+        for n in names:
+            r = self.a11y_tree(window, max(plain_name(n).replace("*", " ").split(), key=len, default=""))
+            cut = cut or r.get("total", 0) > len(r["items"])
+            for i in r["items"]:
+                if deny_item(i["role"], i["name"], match):
+                    found[i["path"]] = i
+        seen = self.a11y_tree(window)["items"]
+        focus = [{"role": i["role"], "name": i["name"], "path": i["path"], "multiline": bool(i.get("multiline"))}
+                 for i in seen if "focused" in i.get("states", [])]
+        silent = point is not None and not any(
+            i.get("w", 0) > 0 and i["x"] <= point[0] < i["x"] + i["w"] and i["y"] <= point[1] < i["y"] + i["h"] for i in seen)
+        return {"items": list(found.values()), "focus": focus, "silent": silent, "truncated": cut}
 
     def a11y_text(self, window: dict) -> str:
         """Visible text of the window in reading order (<= ~6000 chars)."""

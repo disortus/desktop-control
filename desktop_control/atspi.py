@@ -5,6 +5,7 @@
 #   python3 -I atspi.py focus PID TITLE PATH ROLE NAME [REF]   (ok only when focus is confirmed)
 #   python3 -I atspi.py field PID TITLE [PATH ROLE NAME [REF]]  (read a field whole; no item: the focused one)
 #   python3 -I atspi.py set   PID TITLE PATH ROLE NAME [REF]   < {"text": "..."}
+#   python3 -I atspi.py deny  PID TITLE  < {"names": [...], "points": [[x, y]...], "hidden": bool}  (see deny())
 # "ref" (from tree items) is the element's D-Bus object path: a mismatch gives {"error": "stale"}.
 # set reads its text ONLY from stdin JSON, so typed text never shows in `ps`; a TEXT in argv (the
 # old form PATH ROLE NAME TEXT [REF]) is refused with an error, never used. Alternatively the whole
@@ -29,7 +30,7 @@ import time
 import pyatspi
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # run as a script under -I
-from a11y import matcher, sanitize  # noqa: E402
+from a11y import deny_item, deny_match, matcher, sanitize  # noqa: E402
 
 ROLES = {
     "push button", "toggle button", "check box", "radio button", "menu", "menu item",
@@ -573,6 +574,8 @@ def _handle(argv, stdin, env, find):
         return {"window": sanitize(w.name), "items": out, "total": count[0], **tag}
     if mode == "field":
         return field(w, list(argv[3:]))
+    if mode == "deny":
+        return {**deny(w, stdin() if callable(stdin) else stdin or {}), **tag}
     a = list(argv[3:])
     req = request(mode, a, stdin) if mode != "text" else ({"path": a[0]} if a else request(mode, a, stdin))
     if req.get("error"):
@@ -760,6 +763,95 @@ def field(w, a):
             out["rows"] = []  # changed while being read: the structure counts as not verified
     out["value"] = "\n".join(parts)
     out["truncated"] = min(left) < 0
+    return out
+
+
+# ---------------- deny: what DESKTOP_DENY_BUTTONS asks about a window ----------------
+
+# Nothing can be said about a point where the deepest element is one of these: the app draws there itself.
+SILENT = {"canvas", "drawing area", "unknown", "application"} | TOP
+HOLDERS = {"panel", "filler", "layered pane", "scroll pane", "viewport", "root pane"}
+HIT_NODES = 3000
+
+
+def _hit_role(w, x, y):
+    """(role, number of children) of the deepest showing element at the point."""
+    best, stack, left = (-1, "", 0), [(w, 0)], HIT_NODES
+    while stack and left > 0:
+        node, depth = stack.pop()
+        left -= 1
+        try:
+            role, n = role_of(node), node.childCount
+            if depth > best[0]:
+                best = (depth, role, n)
+            for i in range(min(n, 500)):
+                child = node.getChildAtIndex(i)
+                if child is None or not child.getState().contains(pyatspi.STATE_SHOWING):
+                    continue
+                cx, cy, cw, ch = extents(child)
+                if cw <= 0 or ch <= 0 or (cx <= x < cx + cw and cy <= y < cy + ch):
+                    if cw > 0 and ch > 0:
+                        stack.append((child, depth + 1))
+                    elif child.childCount:  # a wrapper without a size of its own
+                        stack.append((child, depth))
+        except Exception:
+            continue
+    return best[1], best[2]
+
+
+def _silent(w, x, y):
+    role, children = _hit_role(w, x, y)
+    return role in SILENT or (not children and (role in HOLDERS or role.startswith("document")))
+
+
+def deny(w, req):
+    """One walk over the window and the menus of its app: elements whose name is on the list, what has
+    the focus, and whether the tree says anything about any of the points."""
+    if isinstance(req, str):
+        req = json.loads(req or "{}")
+    match, hidden = deny_match(req.get("names", [])), bool(req.get("hidden"))
+    out = {"items": [], "focus": [], "silent": False, "truncated": False}
+    stack = [(w, "")]
+    try:  # open menus are windows of their own
+        app = w.getApplication() if hasattr(w, "getApplication") else w.get_application()
+        stack += [(t, f"@{i}") for i, t in enumerate(app) if t is not None and role_of(t) not in ("frame", "dialog") and t != w
+                  and t.getState().contains(pyatspi.STATE_SHOWING)]
+    except Exception:
+        pass
+    left = SEARCH_BUDGET
+    while stack:
+        node, path = stack.pop()
+        left -= 1
+        if left < 0:
+            out["truncated"] = True
+            break
+        try:
+            st, role, name = node.getState(), role_of(node), node.name or ""
+            if path and not st.contains(pyatspi.STATE_SHOWING) and (not hidden or role.startswith("document")):
+                continue
+            if deny_item(role, name, match):
+                item = {"path": path, "role": role, "name": sanitize(name, 80), "ref": ref_of(node)}
+                try:
+                    x, y, ww, hh = extents(node)
+                    item.update(x=x, y=y, w=ww, h=hh)
+                except Exception:
+                    pass
+                out["items"].append(item)
+            if st.contains(pyatspi.STATE_FOCUSED):
+                out["focus"].append({"path": path, "role": role, "name": sanitize(name, 80),
+                                     "multiline": st.contains(pyatspi.STATE_MULTI_LINE)})
+            for i in range(node.childCount - 1, -1, -1):
+                child = node.getChildAtIndex(i)
+                if child is not None:
+                    stack.append((child, f"{path}.{i}" if path else str(i)))
+        except Exception:
+            continue
+    points = req.get("points") or []
+    try:
+        out["box"] = extents(w)
+    except Exception:
+        pass
+    out["silent"] = any(_silent(w, x, y) for x, y in points)
     return out
 
 
