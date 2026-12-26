@@ -180,7 +180,8 @@ pause after you took over, a red mark is an error, a tick is the end of the sess
 
 It needs GTK 3 and pycairo for the system Python, on Wayland also gtk-layer-shell
 (Debian/Ubuntu: `sudo apt install python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`); `doctor` names what is missing.
-The agent's own screenshots never contain it: it hides while they are taken, about 35 ms more per click on X11.
+It flies to the target first and the click comes when it lands, so a click takes up to about 0.5 s longer than without it.
+The agent's own screenshots never contain it: it hides while they are taken, about 0.3 s around a click.
 On KDE the server asks KWin to leave it out of captures instead, if a test picture proves that this works; then it is
 missing from your own screen recordings too. Checked on X11 (metacity) and sway, **not on KDE**.
 Your normal pointer stays visible as well: a program cannot hide it on Wayland.

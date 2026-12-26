@@ -22,7 +22,10 @@ import time
 WATCH = 20.0       # s after the last tool call the agent counts as thinking (WATCH_SECONDS of the server)
 ERROR_SHOWN = 2.0
 DONE_SHOWN = 1.5
-GLIDE = 0.18       # s of flight between two points
+PULL = 16.0        # 1/s, how hard the target pulls (a critically damped spring): 0.3 s for 100 px, 0.55 s for 1200
+NEAR = 1.5         # px from the target: arrived
+REAPPEAR = 0.09    # s without a new "hide" before the cursor comes back: several pictures are one absence
+FADE = 0.08        # s of coming back
 RING = 0.45        # s of the click ring
 TRAIL = 0.35       # s a trail point lives
 
@@ -70,31 +73,46 @@ class States:
 
 
 class Motion:
-    """Where the tip is at a moment. hide() ends every animation; show() starts a new flight over what
-    happened while nothing could be seen, so the human still sees where the agent went and clicked."""
+    """Where the tip is at a moment: a critically damped spring, so it starts and lands softly and a new target
+    in mid-flight bends the flight without a jerk. hide() ends every animation; show() goes on from where the
+    cursor was last seen, so the human still sees where the agent went and clicked."""
 
     def __init__(self):
         self.src = self.dst = None
-        self.t0 = self.clicked = -math.inf
+        self.v = (0.0, 0.0)  # px/s at t0
+        self.t0 = self.lands = self.clicked = self.shown = -math.inf
         self.visible, self.seen, self.unseen_click = True, None, False
         self.points: list[tuple[float, tuple[float, float]]] = []
 
+    def _axis(self, i: int, t: float) -> tuple[float, float]:
+        """(distance to the target, speed) along x or y."""
+        e, dt = self.src[i] - self.dst[i], t - self.t0
+        c, k = self.v[i] + PULL * e, math.exp(-PULL * dt)
+        return (e + c * dt) * k, (c - PULL * (e + c * dt)) * k
+
     def at(self, t: float):
-        if self.dst is None:
-            return None
-        k = min(1.0, max(0.0, (t - self.t0) / GLIDE))
-        k = 1 - (1 - k) ** 3
-        return tuple(a if a == b else a + (b - a) * k if k < 1 else b for a, b in zip(self.src, self.dst))
+        if self.dst is None or t >= self.lands:
+            return self.dst
+        return tuple(self.dst[i] + self._axis(i, max(t, self.t0))[0] for i in (0, 1))
+
+    def _fly(self, src, v, t: float) -> None:
+        self.src, self.v, self.t0, end = src, v, t, t
+        while end < t + 2 and max(math.hypot(*(self._axis(i, x)[0] for i in (0, 1))) for x in (end, end + 0.03)) > NEAR:
+            end += 0.01
+        self.lands = end if end > t else -math.inf
 
     def move(self, x: float, y: float, t: float) -> None:
         if (x, y) == self.dst:
             return
-        self.src = self.at(t) if self.visible and self.dst else (x, y)
-        self.dst, self.t0 = (x, y), t if self.src != (x, y) else -math.inf
+        flying = self.visible and self.dst is not None and t < self.lands
+        src = self.at(t) if self.visible and self.dst else (x, y)
+        v = tuple(self._axis(i, max(t, self.t0))[1] for i in (0, 1)) if flying else (0.0, 0.0)
+        self.dst = (x, y)
+        self._fly(src, v, t)
 
     def click(self, t: float) -> None:
         if self.visible:
-            self.clicked = max(t, self.t0 + GLIDE)
+            self.clicked = max(t, self.lands)
         else:
             self.unseen_click = True
 
@@ -102,21 +120,25 @@ class Motion:
         if not self.visible:
             return
         self.seen, self.unseen_click = self.at(t), t < self.clicked + RING / 3 and self.clicked > 0
-        self.visible, self.t0, self.clicked, self.points = False, -math.inf, -math.inf, []
+        self.visible, self.points = False, []
+        self.lands = self.clicked = -math.inf
 
     def show(self, t: float) -> None:
         if self.visible:
             return
-        self.visible = True
+        self.visible, self.shown = True, t
         if self.dst is not None and self.seen not in (None, self.dst):
-            self.src, self.t0 = self.seen, t
+            self._fly(self.seen, (0.0, 0.0), t)
         if self.unseen_click:
             self.click(t)
         self.unseen_click = False
 
+    def alpha(self, t: float) -> float:
+        return min(1.0, max(0.15, (t - self.shown) / FADE))
+
     def sample(self, t: float) -> None:
         """Remember a trail point (called for every drawn frame)."""
-        if t < self.t0 + GLIDE:
+        if t < self.lands:
             self.points.append((t, self.at(t)))
         self.points = self.trail(t)
 
@@ -129,7 +151,7 @@ class Motion:
         return k if 0 <= k < 1 else None
 
     def busy(self, t: float) -> bool:
-        return self.visible and (t < self.t0 + GLIDE or t < self.clicked + RING or bool(self.trail(t)))
+        return self.visible and (t < self.lands or t < self.clicked + RING or t < self.shown + FADE or bool(self.trail(t)))
 
 
 # ---------------- drawing (cairo) ----------------
@@ -371,7 +393,8 @@ def main() -> None:
     states, motion = States(), Motion()
     windows: list = []
     marker: list = [None]
-    timer: list = [0, 0]  # source id, period
+    timer: list = [0, 0]  # what stops it, period
+    back: list = [0]  # the timer of the return after "show"
     kwin: list = [None]
     greeted: list = []  # "ready" is said once, with the first painted frame
 
@@ -451,6 +474,9 @@ def main() -> None:
                     cr.fill()
                 return True
             x, y = motion.at(t)
+            alpha = motion.alpha(t)
+            if alpha < 1:
+                cr.push_group()
             if paint.c["trail"]:
                 paint.trail(cr, [(s, (px - self.x, py - self.y)) for s, (px, py) in motion.trail(t)], t)
             cr.translate(x - self.x, y - self.y)
@@ -459,6 +485,9 @@ def main() -> None:
                 paint.ring(cr, ring)
             if -40 * paint.k < x - self.x < self.w + 40 * paint.k:
                 paint.cursor(cr, states.at(t), t, self.w - (x - self.x))
+            if alpha < 1:
+                cr.pop_group_to_source()
+                cr.paint_with_alpha(alpha)
             return True
 
         def confirm(self, done):
@@ -481,6 +510,9 @@ def main() -> None:
     CONFIRM_TICKS = 2 if wayland else 3  # X11: the compositor paints the frame one refresh after us
 
     def build(*_):
+        if timer[0]:
+            timer[0]()
+            timer[:] = [0, 0]
         for s in windows:
             s.win.destroy()
         windows[:] = [Surface(display.get_monitor(i)) for i in range(display.get_n_monitors())]
@@ -490,8 +522,9 @@ def main() -> None:
         motion.sample(t)
         for s in windows:
             s.refresh(t)
+        before = timer[0]
         plan()
-        return timer[0] != 0
+        return timer[0] is before  # else this source has just been removed
 
     def plan():
         """Frames only while something moves: fast for a flight, slower for a turning badge, one single
@@ -501,17 +534,28 @@ def main() -> None:
         if not motion.visible or motion.dst is None:
             want = 0
         elif motion.busy(t):
-            want = 16
+            want = 1  # every frame of the monitor
         elif state in ("work", "think"):
-            want = 40
+            want = 33
         elif state == "error":
             want = 100
         else:
             want = 0
         if want != timer[1]:
             if timer[0]:
-                GLib.source_remove(timer[0])
-            timer[:] = [GLib.timeout_add(want, frame) if want else 0, want]
+                timer[0]()
+            timer[:] = [start(want) if want else 0, want]
+
+    def start(period):
+        """Call frame() from now on; returns what stops it. A flight follows the monitor's own clock: a
+        timer of 16 ms drifts against it and the cursor stutters."""
+        if period > 1:
+            n = GLib.timeout_add(period, frame)
+            return lambda: GLib.source_remove(n)
+        x, y = motion.dst
+        s = next((s for s in windows if s.x <= x < s.x + s.w and s.y <= y < s.y + s.h), windows[0])
+        n = s.win.add_tick_callback(lambda *_: frame() or True)
+        return lambda: s.win.remove_tick_callback(n)
 
     def answer(remaining, reply):
         n = [len(remaining)]
@@ -561,15 +605,32 @@ def main() -> None:
         Gtk.main_quit()
         return False
 
+    def reappear():
+        back[0] = 0
+        motion.show(now())
+        frame()
+        return False
+
     def handle(m):
         t, cmd = now(), m.get("cmd")
+        if back[0] and cmd in ("hide", "fly"):
+            GLib.source_remove(back[0])
+            back[0] = 0
         if cmd == "move":
             motion.move(m["x"], m["y"], t)
+        elif cmd == "fly":  # answered on arrival
+            motion.show(t)
+            motion.move(m["x"], m["y"], t)
+            GLib.timeout_add(max(0, math.ceil((motion.lands - t) * 1000)) if motion.lands > t else 0,
+                             lambda: say(done=m["id"]) and False)
         elif cmd == "click":
             motion.move(m["x"], m["y"], t)
             motion.click(t)
         elif cmd == "state":
             states.set(m["state"], t)
+            if back[0] and m["state"] != "work":  # the tool is done: no more pictures to wait for
+                GLib.source_remove(back[0])
+                reappear()
             if states.ended:
                 motion.show(t)
                 GLib.timeout_add(int(DONE_SHOWN * 1000), leave)
@@ -577,7 +638,7 @@ def main() -> None:
             motion.hide(t)
             answer(windows, {"hidden": m["id"]})
         elif cmd == "show":
-            motion.show(t)
+            back[0] = back[0] or GLib.timeout_add(int(REAPPEAR * 1000), reappear)
             if not wayland:
                 for s in windows:
                     s.win.get_window().raise_()

@@ -470,6 +470,20 @@ def unseen(fn):
     return run
 
 
+def fly_to(x: int, y: int) -> None:
+    """The agent's cursor (if on) flies to a point of the real screen before the action. That takes up to
+    half a second, so look afterwards whether the human took over meanwhile."""
+    if CURSOR.usable:
+        guard()
+        CURSOR.fly(x, y)
+        guard()
+
+
+def fly_to_item(it: dict) -> None:
+    if it.get("w", 0) > 0:
+        fly_to(it["x"] + it["w"] // 2, it["y"] + it["h"] // 2)
+
+
 def cheap_frames() -> bool:
     """Whether the settle loop may poll frames. False where a capture is slow or can show a dialog
     (XDG portal, spectacle): then actions wait a fixed time and the change check is skipped."""
@@ -1052,6 +1066,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
     bad = [m for m in mods if m not in K.MODIFIERS]
     if bad:
         raise BackendError(f"modifiers: ctrl, alt, shift, super (not {bad})")
+    fly_to(*real(x, y))
     before()
     clicks = max(1, min(clicks, 3))
     backend().click(*real(x, y), button=button, clicks=clicks, modifiers=mods)
@@ -1062,6 +1077,7 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1, modifiers: str 
 def move_mouse(x: int, y: int, look: bool = False):
     """Move the pointer to (x, y) without clicking, e.g. to open hover menus or tooltips."""
     check_xy((x, y))
+    fly_to(*real(x, y))
     before()
     backend().move(*real(x, y))
     return after(look, f"cursor at {x},{y}")
@@ -1071,8 +1087,9 @@ def move_mouse(x: int, y: int, look: bool = False):
 def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     """Drag with the left button held from (x0, y0) to (x1, y1)."""
     check_xy((x0, y0), (x1, y1))
-    before("drag")
     a, b = real(x0, y0), real(x1, y1)
+    fly_to(*a)
+    before("drag")
     be = backend()
     be.move(*a)
     be.button("left", True)
@@ -1092,6 +1109,7 @@ def scroll(x: int, y: int, direction: str = "down", amount: int = 5, look: bool 
     check_xy((x, y))
     if direction not in ("up", "down", "left", "right"):
         raise BackendError("direction: up, down, left or right")
+    fly_to(*real(x, y))
     before("scroll")
     amount = max(1, min(amount, 30))
     backend().scroll(*real(x, y), direction, amount)
@@ -1544,6 +1562,7 @@ def ui_click(index: int | None = None, button: str = "left", clicks: int = 1, lo
     it, w = the_target(index, query, role, window, ocr)
     if it["role"] == "password text":
         raise BackendError("password field: the human must fill it")
+    fly_to_item(it)
     how = "" if (button, clicks) == ("left", 1) else f" {button}×{clicks}"
     if it.get("ocr"):  # OCR boxes are screen pixels read just now: no window to bring forward
         if it.get("w", 0) <= 0:
@@ -1615,6 +1634,7 @@ def ui_set_text(index: int | None = None, text: str | None = None, enter: bool =
     text = check_text(text, html)
     before()
     it, w = the_target(index, query, role, window, field=True)
+    fly_to_item(it)
     return after(look, set_field(w, it, text, html, enter))
 
 

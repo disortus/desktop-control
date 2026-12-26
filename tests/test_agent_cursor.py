@@ -69,23 +69,50 @@ def test_states_over_time():
     assert s.at(1003) == "done"  # nothing comes after the end
 
 
+def flight(m, t0, t1, step=1 / 60):
+    return [m.at(t0 + i * step)[0] for i in range(int((t1 - t0) / step) + 1)]
+
+
+def test_a_flight_starts_and_lands_softly():
+    m = ov.Motion()
+    m.move(0, 10, 0)
+    assert m.at(0) == (0, 10)  # the first position: no flight from nowhere
+    m.move(1000, 10, 1)
+    assert 0.35 < m.lands - 1 < 0.7
+    xs = flight(m, 1, m.lands + 0.1)
+    steps = [b - a for a, b in zip(xs, xs[1:])]
+    assert min(steps) >= 0 and xs[-1] == 1000  # never back, never beyond
+    assert steps[0] < 50 and max(steps) < 110 and max(b - a for a, b in zip(steps[1:], steps)) < 50  # no jump
+    m.move(1100, 10, 10)
+    assert m.lands - 10 < 0.4  # a short way is quicker
+
+
+def test_a_new_target_in_flight_makes_no_jerk():
+    m = ov.Motion()
+    m.move(0, 0, 0)
+    for i in range(1, 13):  # a drag: a step every 20 ms
+        m.move(i * 80, 0, 1 + i * 0.02)
+        before, at, later = (m.at(1 + i * 0.02 + d)[0] for d in (0, 0.001, 0.002))
+        assert at >= before and abs((later - at) - (at - before)) < 1
+    assert m.at(3) == (960, 0)
+
+
 def test_hide_cancels_and_show_tells_what_happened_unseen():
     m = ov.Motion()
     m.move(10, 10, 0)
-    assert m.at(0) == (10, 10)  # the first position: no flight from nowhere
     m.move(110, 10, 1)
     m.click(1)
     assert 10 <= m.at(1.05)[0] < 110 and m.busy(1.05)
     m.hide(1.05)
     assert not m.busy(1.05) and m.ring(1.06) is None and not m.trail(1.06) and m.at(1.06) == (110, 10)
     m.show(2)
-    assert m.at(2)[0] < 110 and m.busy(2)  # a new flight, from where it was last seen
-    end = 2 + ov.GLIDE
-    assert m.at(end) == (110, 10) and m.ring(end + 0.01) is not None
+    assert m.at(2)[0] < 110 and m.busy(2) and m.alpha(2) < 0.5  # it goes on from where it was last seen
+    end = m.lands
+    assert 2 < end < 2.6 and m.at(end) == (110, 10) and m.ring(end + 0.01) is not None and m.alpha(end) == 1
     assert not m.busy(end + 5)
     m.hide(10)
     m.show(11)
-    assert not m.busy(11)  # nothing new: no replay
+    assert m.lands < 11 and not m.busy(11 + ov.FADE)  # nothing new: no replay
 
 
 # ---------------- the client ----------------
@@ -101,6 +128,8 @@ for line in sys.stdin:
     m = json.loads(line); log.write(line)
     if m.get("cmd") == "hide" and mode != "deaf":
         print(json.dumps({"hidden": m["id"]}), flush=True)
+    if m.get("cmd") == "fly" and mode != "deaf":
+        time.sleep(0.1); log.write('{"cmd": "landed"}\\n'); print(json.dumps({"done": m["id"]}), flush=True)
 """
 
 
@@ -173,6 +202,40 @@ def test_a_click_is_shown_and_one_hide_covers_each_series(cur, tmp_path):
     assert tail == ["hide", "show", "click", "hide", "show"], cmds  # before-frames, the click, the settle series
     click = next(m for m in sent(tmp_path) if m.get("cmd") == "click")
     assert (click["x"], click["y"]) == (20, 20)  # real pixels
+
+
+@posix
+def test_the_cursor_lands_before_the_click(cur, tmp_path, fake):
+    c = cur()
+    ready(c)
+    server.click(10, 10)
+    server.click(200, 100)
+    cmds = [m.get("cmd") for m in sent(tmp_path)]
+    assert cmds.count("fly") == 1 and cmds.index("fly") < cmds.index("landed")
+    rest = [x for x in cmds[cmds.index("landed"):] if x in ("hide", "show", "click")]
+    assert rest == ["hide", "show", "click", "hide", "show"]
+
+
+@posix
+def test_a_takeover_during_the_flight_stops_the_click(cur, fake, monkeypatch):
+    c = cur()
+    ready(c)
+    server.click(10, 10)
+    n = len([x for x in fake.calls if x[0] == "click"])
+    monkeypatch.setattr(c, "fly", lambda x, y: server._state.update(paused=True))
+    with pytest.raises(BackendError, match="Paused"):
+        server.click(200, 100)
+    assert len([x for x in fake.calls if x[0] == "click"]) == n
+
+
+@posix
+def test_a_deaf_helper_delays_a_click_only_shortly(cur, fake):
+    c = cur("deaf")
+    ready(c)
+    c.send("move", x=1, y=1)
+    t0 = time.monotonic()
+    c.fly(500, 500)
+    assert time.monotonic() - t0 < ac.FLY_TIMEOUT + 0.3
 
 
 @posix

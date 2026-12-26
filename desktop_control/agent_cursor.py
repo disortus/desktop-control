@@ -1,6 +1,7 @@
 """The server's side of the agent's cursor (drawn by cursor_overlay.py). Off unless DESKTOP_CURSOR=1.
 
-Promises to the server: nothing here raises, and only hide() waits, at most HIDE_TIMEOUT. A helper that is
+Promises to the server: nothing here raises; only hide() waits, at most HIDE_TIMEOUT, and fly(), at most
+FLY_TIMEOUT: the cursor lands first and the click comes after, as with a hand. A helper that is
 missing, hung or dead means no cursor, never a failed tool; it is restarted at most every RESTART_AFTER s.
 
 The cursor must not get into the agent's own pictures. Way B, always right: hide before the first grab of
@@ -21,6 +22,8 @@ import time
 from . import cursor_overlay as O
 
 HIDE_TIMEOUT = 0.15
+FLY_TIMEOUT = 0.8
+STEP = 12  # px: a shorter way is not waited for
 RESTART_AFTER = 30.0
 WRAPPED = ("grab", "move", "click", "scroll", "a11y_act", "a11y_set_text")
 _INTS = {"size": (34, 20, 64), "glow": (40, 0, 100), "trail": (50, 0, 100)}
@@ -152,6 +155,17 @@ class AgentCursor:
                 return False
             self.cond.wait_for(lambda: n in self.answers or p is not self.proc, timeout)
             return self.answers.pop(n, False)
+
+    def fly(self, x: int, y: int) -> None:
+        """Show the way to (x, y) and return when the cursor is there."""
+        if not self.usable:
+            return
+        old = self.last.get("move")
+        self.last["move"] = {"cmd": "move", "x": x, "y": y}
+        if self.series or not self.ready or not old or max(abs(old["x"] - x), abs(old["y"] - y)) < STEP:
+            self.send("move", x=x, y=y)
+        else:
+            self.ask("fly", FLY_TIMEOUT, x=x, y=y)
 
     def kill(self) -> None:
         with self.cond:
