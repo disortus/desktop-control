@@ -294,7 +294,7 @@ def test_a_stopped_helper_does_not_block_sending(cur):
     assert time.monotonic() - t0 < 2
 
 
-@posix
+@pytest.mark.skipif(sys.platform != "linux", reason="elsewhere doctor says that the cursor is for Linux only")
 def test_missing_packages_are_said_in_doctor_and_not_retried(cur, tmp_path):
     c = cur("missing")
     wait(lambda: c.error)
