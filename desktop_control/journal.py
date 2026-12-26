@@ -245,9 +245,13 @@ class Journal:
         fd = self.open()
         try:
             if data and (size := os.fstat(fd).st_size) and size + len(data) > self.max_bytes:
+                if fcntl is None:  # Windows renames no open file; elsewhere the open one holds the lock
+                    os.close(fd)
+                    fd = -1
                 self.rotate()
-                os.close(fd)
-                fd = -1
+                if fd >= 0:
+                    os.close(fd)
+                    fd = -1
                 fd = self.open()
             sent = os.write(fd, data) if data else 0
             if sent != len(data):
