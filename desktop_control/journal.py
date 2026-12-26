@@ -51,6 +51,8 @@ CODES = [(code, re.compile(rx, re.I)) for code, rx in (
     ("not_active", r"did not become active|could not confirm that window|is no longer active|is not active"),
     ("ambiguous", r"matches for|several windows match"),
     ("no_focus", r"did not confirm keyboard focus|the focus moved"),
+    ("still_open", r"^still open"),
+    ("no_effect", r"did not \w+: the system or the app ignored"),
     ("still_there", r"^.{0,300}? is still there after"),
     ("not_found", r"^window .* not found|^no active window|^no .* in window|not found within|was not present"),
     ("unsupported", r"not supported"),

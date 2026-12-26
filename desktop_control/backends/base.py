@@ -132,6 +132,16 @@ class Backend(ABC):
     def focus(self, window: dict) -> None:
         """Raise, un-minimize and focus."""
 
+    def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
+        """Ask for close (softly: the app may ask about unsaved work, its process is never killed), minimize,
+        maximize, restore (out of minimized if the window is, else out of maximized), move (box = x, y as in
+        windows()) or resize (box = w, h). The caller looks whether it happened."""
+        raise BackendError(f"{self.name}: window actions are not supported")
+
+    def window_maximized(self, window: dict) -> bool | None:
+        """None: not known on this system."""
+        return None
+
     @abstractmethod
     def launch(self, app: str, accessibility: bool = True) -> str:
         """Start an app by name/id/command, or open a URL/file with the default handler.

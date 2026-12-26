@@ -797,6 +797,39 @@ class X11Backend(Backend):
         except BackendError:  # wmctrl can crash on odd windows; xdotool sends the same EWMH request
             xdo("windowactivate", "--sync", str(int(window["id"], 16)))
 
+    def _states(self, window: dict, prop: str) -> list[str] | None:
+        """The atoms of a window property, None if they cannot be read."""
+        xl = self._x()
+        if xl:
+            return xl.prop_atoms(int(window["id"], 16), prop)
+        try:
+            out = run("xprop", "-id", window["id"], prop, timeout=2)
+        except BackendError:
+            return None
+        return re.findall(r"\w+", out.partition("=")[2] or out.partition("protocols")[2])
+
+    def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
+        wid = window["id"]
+        if action == "close":
+            # without this protocol the window manager would cut the program's connection: a kill
+            if "WM_DELETE_WINDOW" not in (self._states(window, "WM_PROTOCOLS") or []):
+                raise BackendError(f'window "{window["title"]}" cannot be asked to close, only killed: nothing was done')
+            run("wmctrl", "-ic", wid)
+        elif action == "minimize":
+            xdo("windowminimize", str(int(wid, 16)))
+        elif action == "restore" and window["hidden"]:
+            self.focus(window)
+        elif action in ("maximize", "restore"):
+            run("wmctrl", "-ir", wid, "-b", ("add" if action == "maximize" else "remove") + ",maximized_vert,maximized_horz")
+        elif action == "move":  # gravity 10 (static): the place of the window itself, not of its frame
+            run("wmctrl", "-ir", wid, "-e", f"10,{box[0]},{box[1]},-1,-1")
+        else:
+            run("wmctrl", "-ir", wid, "-e", f"0,-1,-1,{box[0]},{box[1]}")
+
+    def window_maximized(self, window: dict) -> bool | None:
+        states = self._states(window, "_NET_WM_STATE")
+        return None if states is None else {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"} <= set(states)
+
     def launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
             spawn("xdg-open", os.path.expanduser(app))

@@ -38,6 +38,7 @@ from . import html_text as H
 from . import keys as K
 from . import ocr as OCR
 from . import settle as S
+from . import window_actions as W
 from .a11y import sanitize
 from .agent_cursor import AgentCursor
 from .apps import is_chromium_like
@@ -1511,6 +1512,50 @@ def focus_window(window: str, look: bool = False, marks: bool = False):
     return after(look, msg, marks, judge=mon is None)
 
 
+@tool(ACT)
+def window_action(window: str, action: str, x: int | None = None, y: int | None = None, width: int | None = None,
+                  height: int | None = None, look: bool = False):
+    """Do something to a window itself. action: close, minimize, maximize, restore (back from minimized, else from
+    maximized), move (x, y: the new top-left corner), resize (width, height), all in screenshot pixels, as list_windows
+    gives them. window: id or part of title/app name ("active" = the active one); it must fit one window only.
+    close asks the program to close the window and never kills it: "still open" means that it did not, most often
+    because it asks about unsaved changes: look, and leave that decision to the human. The reply says what the window
+    did, not only that it was asked. look=True returns a screenshot after."""
+    W.check(window, action, x, y, width, height)
+    if x is not None:
+        check_xy((x, y))
+    before("focus_window")
+    w = find_window("" if window.casefold() == "active" else window)
+    same = [] if window.casefold() == "active" else W.rivals(backend().windows(), window, w)
+    if same:
+        raise BackendError("several windows match, give the id of one: "
+                           + ", ".join(f'{r["id"]} "{r["title"]}"' for r in same[:MAX_LISTED]) + ": nothing was done")
+    k = view()["k"]
+    box = real(x, y) if action == "move" else (round(width / k), round(height / k)) if action == "resize" else None
+    result, now = W.perform(backend(), w, action, box, check_cancel)
+    name, past = f'"{w["title"]}"', {"close": "closed"}.get(action, action.rstrip("e") + "ed")
+    if action in ("move", "resize"):
+        asked = f"{x},{y}" if action == "move" else f"{width}x{height}"
+        got = "{},{}".format(*shot(now["x"], now["y"])) if action == "move" else f'{round(now["w"] * k)}x{round(now["h"] * k)}'
+        msg = f"{past} {name} to {got}" + (f" (WARNING: not to {asked} as asked, the system or the app allows no more)"
+                                          if result == "other" else "")
+    else:
+        msg = f"{past} {name}"
+    msg = {"already": f"{name} is already {'there' if box and action == 'move' else 'that size' if box else past}",
+           "unhidden": f"restored {name}: it is no longer minimized", "unmaximized": f"restored {name}: it is no longer maximized",
+           "still open": f"still open: {name} did not close within {W.TIMEOUT:g} s, it may be asking something",
+           "nothing": f"{name} did not {action}: the system or the app ignored the request",
+           "unknown": f"{action} was requested for {name}, but the result is NOT confirmed: this system does not tell; "
+                      "take a screenshot"}.get(result, msg)
+    if result == "already" and action == "restore":
+        msg = f"{name} is neither minimized nor maximized: nothing to restore"
+    if result in ("nothing", "unknown") or (result == "still open" and _state["batch"]):
+        raise BackendError(after(False, msg, judge=False))
+    if result == "still open":
+        JOURNAL.fail("still_open")
+    return after(look, msg, judge=False)
+
+
 def follow_window(w: dict) -> int | None:
     """With several monitors, remember the monitor holding the window's center for the next
     screenshot(). The current frame is NOT changed: coordinates the model holds stay those of the
@@ -1760,7 +1805,7 @@ def read_text(window: str = "", offset: int = 0, limit: int = 6000) -> str:
 # ================= tools: control =================
 
 BATCHABLE = {"click": click, "move_mouse": move_mouse, "drag": drag, "scroll": scroll, "type_text": type_text,
-             "key": key, "focus_window": focus_window, "ui_click": ui_click, "ui_set_text": ui_set_text}
+             "key": key, "focus_window": focus_window, "window_action": window_action, "ui_click": ui_click, "ui_set_text": ui_set_text}
 BATCH_WAITS = ("wait", "wait_for")
 
 
@@ -1834,6 +1879,8 @@ def check_batch(actions) -> None:
                 check_text(args.get("text"), args.get("html", ""))
             elif name == "type_text":
                 check_html(args.get("html", ""))
+            elif name == "window_action":
+                W.check(*(args.get(k) for k in ("window", "action", "x", "y", "width", "height")))
             elif name == "wait_for":
                 check_wait_for(args.get("text", ""), args.get("role", ""), args.get("timeout", 5.0))
         except BackendError as e:
@@ -1845,7 +1892,7 @@ def batch(actions: list[dict], look: bool = True):
     """Run several actions in one call, stopping at the first error or human takeover.
     actions: [{"tool": "click", "x": 10, "y": 20}, {"tool": "wait", "seconds": 0.5},
     {"tool": "type_text", "text": "привет", "enter": true}]. Allowed tools: click, move_mouse, drag,
-    scroll, type_text, key, focus_window, ui_click, ui_set_text, wait, wait_for.
+    scroll, type_text, key, focus_window, window_action, ui_click, ui_set_text, wait, wait_for.
     To fill a form in one call, name the elements instead of numbering them; the search happens when the
     step runs and must find exactly one: [{"tool": "wait_for", "text": "Subject", "timeout": 10},
     {"tool": "ui_set_text", "query": "Subject", "text": "Algebra"}, {"tool": "ui_click", "query": "Save"}].

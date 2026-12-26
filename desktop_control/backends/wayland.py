@@ -308,6 +308,9 @@ def parse_sway_tree(tree: dict) -> list[dict]:
                    "active": bool(node.get("focused")),
                    "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
                    "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)}
+            if node["type"] == "floating_con":
+                win["floating"] = True
+                win["bar"] = (node.get("deco_rect") or {}).get("height", 0)  # its title bar, above the rect
             wr = node.get("window_rect")
             if wr:  # the client surface inside the container (past border and title bar)
                 win["cx"], win["cy"] = win["x"] + wr.get("x", 0), win["y"] + wr.get("y", 0)
@@ -1321,6 +1324,37 @@ class WaylandBackend(Backend):
                 raise BackendError("the Window Calls extension did not answer Activate")
         else:
             raise BackendError(f"window activation is not supported on {self.compositor}")
+
+    def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
+        wid, two = str(window["id"]), [str(v) for v in box or ()]
+        if self.compositor == "kde" and self._has("kdotool"):  # not tried on a real KDE yet
+            state = "minimized" if window["hidden"] else "maximized"
+            cmd = {"close": ("windowclose", wid), "minimize": ("windowminimize", wid),
+                   "maximize": ("windowstate", "--add", "maximized", wid), "restore": ("windowstate", "--remove", state, wid),
+                   "move": ("windowmove", wid, *two), "resize": ("windowsize", wid, *two)}[action]
+            self._run("kdotool", *cmd, timeout=5)
+        elif self.compositor == "sway":
+            if action in ("minimize", "maximize", "restore"):
+                raise BackendError(f"sway has no {action}: nothing was done")
+            if action != "close" and not window.get("floating"):
+                raise BackendError(f"sway places tiled windows itself, only a floating one can be {action}d: nothing was done")
+            cmd = "kill"  # which asks the app to close
+            if box:  # sway counts the title bar in, the window's rect does not; it resizes around the center
+                x, y = box if action == "move" else (window["x"], window["y"])
+                cmd = f"move absolute position {x} {y - window['bar']}"
+                if action == "resize":
+                    cmd = f"resize set {box[0]} px {box[1] + window['bar']} px, {cmd}"
+            self._run("swaymsg", f"[con_id={int(wid)}] {cmd}", timeout=5)
+        else:
+            raise BackendError(f"window actions are not supported on {self.compositor}"
+                               + (" without kdotool" if self.compositor == "kde" else ""))
+
+    def window_maximized(self, window: dict) -> bool | None:
+        info = (self._kwin_info(str(window["id"])) if self.compositor == "kde" else None) or {}
+        both = [info.get(k) for k in ("maximizeHorizontal", "maximizeVertical")]
+        if None in both:
+            return None
+        return all(v is True or (v is not False and str(v).split()[-1:] not in ([], ["0"])) for v in both)
 
     # ---------------- launch ----------------
     def launch(self, app: str, accessibility: bool = True) -> str:
