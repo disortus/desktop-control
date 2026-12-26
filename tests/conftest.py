@@ -190,6 +190,24 @@ class FakeClock:
 
 
 @pytest.fixture
+def real_stop_folders(monkeypatch, no_human_stop):
+    """For tests of the stop itself: the real choice of folders (set the environment first)."""
+    from desktop_control import stop
+
+    monkeypatch.setattr(stop, "folders", no_human_stop)
+
+
+@pytest.fixture(autouse=True)
+def no_human_stop(tmp_path_factory, monkeypatch):
+    """The stop file of the person running the tests is neither read nor written."""
+    from desktop_control import stop
+
+    real, empty = stop.folders, str(tmp_path_factory.getbasetemp() / "no-stop")
+    monkeypatch.setattr(stop, "folders", lambda: [empty])
+    return real
+
+
+@pytest.fixture
 def fake(monkeypatch):
     """A FakeBackend injected into the server; sleeps are skipped to keep tests fast. The settle
     loop and wait_for run on a fake clock (fake.clock); only settle sleeps advance it."""

@@ -1,6 +1,7 @@
 """Server wiring of settle.wait_for_settle: messages, profiles, frame reuse, paste hook."""
 from __future__ import annotations
 
+import pytest
 from PIL import Image, ImageDraw
 
 import desktop_control.server as server
@@ -155,10 +156,10 @@ def test_slow_frames_are_never_polled(fake, monkeypatch):
     monkeypatch.setattr(server.time, "sleep", slept.append)
     fake.cheap_frames = False
     out = server.click(10, 10)
+    assert sum(slept) == pytest.approx(server.SLOW_FRAMES_SETTLE)  # in slices, so that a stop can end it
     server.key("Tab")
     assert not [c for c in fake.calls if c[0] == "grab"]
     assert "screen change not checked" in out and "did not change" not in out
-    assert server.SLOW_FRAMES_SETTLE in slept
 
 
 def test_slow_frames_look_takes_exactly_one_screenshot(fake):

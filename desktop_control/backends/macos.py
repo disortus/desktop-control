@@ -411,6 +411,7 @@ class MacBackend(Backend):
         self.move(x, y)
         make = getattr(Q, "CGEventCreateScrollWheelEvent2", None)  # 10.13+, not variadic
         for _ in range(max(1, min(int(amount), 30))):  # one notch ~ 3 lines, like an X11 wheel click
+            self.check_stop()
             if make is not None:
                 ev = make(None, Q.kCGScrollEventUnitLine, 2, dy * 3, dx * 3, 0)
             else:
@@ -430,6 +431,7 @@ class MacBackend(Backend):
             key = canon_key(key)
             plan.append((mods, key, *self._keycode(key)))
         for mods, key, code, extra in plan:
+            self.check_stop()
             flags, pressed = 0, []
             try:
                 for m in mods:
@@ -476,6 +478,7 @@ class MacBackend(Backend):
 
         shift = MOD_FLAG["shift"]
         for kind, chunk in text_plan(text):
+            self.check_stop()
             if kind == "text":
                 send(chunk)
             elif kind == "tab":

@@ -21,6 +21,7 @@ import math
 import os
 import re
 import signal
+import sys
 import threading
 import time
 import types
@@ -37,10 +38,12 @@ from . import html_text as H
 from . import keys as K
 from . import ocr as OCR
 from . import settle as S
+from . import stop as STOP
 from .a11y import sanitize
 from .agent_cursor import AgentCursor
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
+from .cli import command
 
 SHOT_WIDTH = int(os.environ.get("DESKTOP_SHOT_WIDTH", "1366"))
 # Claude's vision downsizes images whose long side exceeds ~1568 px, which would silently break
@@ -82,6 +85,7 @@ mcp = FastMCP(
     ),
 )
 
+HUMAN_STOP = STOP.Watch()  # `desktop-control stop`: no tool can lift it
 CURSOR = AgentCursor()  # the visible agent cursor: off unless DESKTOP_CURSOR=1
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
@@ -125,6 +129,31 @@ def release_input() -> None:
         pass
 
 
+def unless_stopped(fn, args, kwargs):
+    """Run a tool under the human's stop: refuse to start (doctor may), and turn a stop on the way into an
+    error once every button and modifier is let go. Steps of a batch leave that to the batch."""
+    if _state["batch"]:
+        return fn(*args, **kwargs)
+    if fn.__name__ != "doctor" and (why := STOP.blocked()):
+        raise BackendError(why)
+    HUMAN_STOP.start()
+    try:
+        return fn(*args, **kwargs)
+    except STOP.Halt as e:
+        release_input()
+        raise BackendError(e.reason + (f"\nDone before the stop: {e.done}" if e.done else
+                                       "\nThe call was cut short: part of it may be done")) from None
+
+
+def rest(seconds: float) -> None:
+    """time.sleep that a stop ends."""
+    HUMAN_STOP.check()
+    while seconds > 0:
+        time.sleep(min(NAP_SLICE, seconds))
+        seconds -= NAP_SLICE
+        HUMAN_STOP.check()
+
+
 def mcp_wrapper(call):
     """The async face of a tool for FastMCP: same signature (functools.wraps, so the generated
     JSON schema is unchanged), work done on the worker thread. On cancellation the call's flag
@@ -165,8 +194,8 @@ def tool(annotations: ToolAnnotations):
             if CURSOR.on:  # it must know the display before the first action
                 with contextlib.suppress(Exception):  # the tool itself says what is wrong with the backend
                     backend()
-            with CURSOR.tool(lambda: _state["paused"]):
-                return fn(*args, **kwargs)
+            with CURSOR.tool(lambda: _state["paused"] or STOP.blocked()):
+                return unless_stopped(fn, args, kwargs)
 
         mcp.tool(annotations=annotations)(mcp_wrapper(call))
         return call
@@ -178,6 +207,7 @@ def backend() -> Backend:
     if _backend is None:
         _backend = detect()
         _backend.paste_settle = paste_settle
+        _backend.check_stop = HUMAN_STOP.check
         CURSOR.defer = _worker.submit
         CURSOR.attach(_backend)
     return _backend
@@ -189,9 +219,11 @@ def set_backend(b: Backend | None) -> None:
     _backend = b
     if b is not None:
         b.paste_settle = paste_settle
+        b.check_stop = HUMAN_STOP.check
         CURSOR.attach(b)
     _state.clear()
     _state.update(copy.deepcopy(_FRESH))
+    HUMAN_STOP.seen = None
 
 
 # ---------------- coordinates (pure) ----------------
@@ -414,7 +446,7 @@ def note_call() -> None:
     _state["t_call"] = now
 
 
-def guard() -> None:
+def guard(waiting: bool = False) -> None:
     """Refuse to act if the human used mouse or keyboard since our last action.
 
     Our own synthetic input also resets the OS idle timer, so: idle shorter than the time since
@@ -422,9 +454,18 @@ def guard() -> None:
     lasts while tool calls of any kind keep coming less than WATCH_SECONDS apart (see note_call),
     so chatting between turns never trips it. Backends without an idle clock fall back to "the
     pointer moved away from where we left it".
+
+    The human's stop comes first: what they do during it is no takeover. Neither is the hotkey of the
+    unlock, so the first action after it starts afresh. waiting: no action follows, so there is
+    nothing to refuse while the human is still at it.
     """
+    HUMAN_STOP.check()
     if _state["paused"]:
         raise BackendError("Paused: the human took over. Ask them, then call resume.")
+    if HUMAN_STOP.was_lifted():
+        if not waiting:
+            after_unlock()
+        return
     t = _state["t_act"]
     if t is None:
         return
@@ -444,6 +485,29 @@ def guard() -> None:
     if touched:
         _state["paused"] = True
         raise BackendError("Paused: the human touched the mouse or keyboard. Ask them, then call resume.")
+
+
+def from_here() -> None:
+    """Input before this moment was the human's right: the takeover guard counts from now."""
+    HUMAN_STOP.accept()
+    _state["t_act"] = time.monotonic()
+    try:  # without an idle clock guard() compares the pointer: start from where the human left it
+        _state["last_pos"] = backend().cursor()
+    except Exception:
+        _state["last_pos"] = None
+
+
+def after_unlock() -> None:
+    """The first action after `desktop-control unlock`: refuse, without a pause, until the human has let go."""
+    try:
+        idle = backend().idle_ms()
+    except Exception:
+        idle = None
+    ago = [s for s in (None if idle is None else idle / 1000, HUMAN_STOP.age()) if s is not None]
+    if ago and min(ago) < RESUME_IDLE_MS / 1000:
+        raise BackendError(f"The stop is lifted, but the human is still working (input {min(ago):.1f} s ago): "
+                           "nothing was done, call again later (wait 3 s first)")
+    from_here()
 
 
 def guard_blind() -> bool:
@@ -575,6 +639,12 @@ def before(kind: str = "click", window: str = "") -> None:
         _state["before"] = _state["frame"] = first
     except Exception:
         _state["before"] = _state["noise"] = None
+    HUMAN_STOP.check()  # the last look before the input
+
+
+def settle_sleep(s: float) -> None:
+    _settle_sleep(s)
+    HUMAN_STOP.check()
 
 
 @unseen
@@ -582,7 +652,7 @@ def settle(profile: S.Profile) -> S.Result | None:
     """Wait for the screen to react and settle (see settle.py); None if no frame could be
     grabbed (then a plain sleep of first_ms stood in) or frames are not cheap (a fixed sleep)."""
     if not cheap_frames():
-        time.sleep(min(SLOW_FRAMES_SETTLE, profile.max_ms / 1000))
+        rest(min(SLOW_FRAMES_SETTLE, profile.max_ms / 1000))
         return None
     try:
         b = _state["before"]
@@ -591,9 +661,9 @@ def settle(profile: S.Profile) -> S.Result | None:
                 raise BackendError("no before-frame")
             b = grab_view()
         r = S.wait_for_settle(grab_view, b, profile, noise_frame=_state["noise"],
-                              clock=_settle_clock, sleep=_settle_sleep)
+                              clock=_settle_clock, sleep=settle_sleep)
     except Exception:
-        time.sleep(profile.first_ms / 1000)
+        rest(profile.first_ms / 1000)
         return None
     if r.frame is not None:
         _state["frame"] = r.frame
@@ -605,7 +675,8 @@ def paste_settle(cap_s: float) -> None:
     """Backend hook (Backend.paste_settle): return once the screen reacted to a paste and went
     quiet, at most cap_s. Compares with the latest frame seen (the action's before-frame). With no
     visible change it waits the whole cap: a slow app (Electron) may not have read the clipboard
-    yet, and restoring it early would paste the old content."""
+    yet, and restoring it early would paste the old content. For the same reason a stop does not cut
+    this wait: nothing is pressed during it, and the next step sees the stop."""
     if not cheap_frames():
         time.sleep(cap_s)
         return
@@ -641,7 +712,11 @@ def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
     the picture carries fresh numbered marks and the reply their list, valid for ui_click.
     judge=False: say nothing about changes on the screen (the action happened on another monitor)."""
     _state["tree"] = None
-    r = settle(settle_profile(_state["kind"] or "click"))
+    try:
+        r = settle(settle_profile(_state["kind"] or "click"))
+    except STOP.Halt as e:
+        e.done = msg
+        raise
     img = r.frame if r is not None else None
     if _state["batch"]:
         look = False
@@ -1079,7 +1154,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     try:
         for i in range(1, 13):
             be.move(a[0] + (b[0] - a[0]) * i // 12, a[1] + (b[1] - a[1]) * i // 12)
-            time.sleep(0.02)
+            rest(0.02)
     finally:
         be.button("left", False)
     return after(look, f"dragged {x0},{y0} → {x1},{y1}")
@@ -1123,7 +1198,7 @@ def type_text(text: str, enter: bool = False, look: bool = False, window: str = 
     with clip_notes() as notes:
         backend().type_text(text)
     if enter:
-        time.sleep(0.15)
+        rest(0.15)
         backend().keys(["Return"])
     return after(look, f"typed {len(text)} characters" + (" + Enter" if enter else "") + "".join(notes), marks)
 
@@ -1141,7 +1216,7 @@ def acted() -> None:
 def press_enter_if(ok: bool) -> str:
     if not ok:
         return "; Enter was NOT pressed because the result is not verified"
-    time.sleep(0.15)
+    rest(0.15)
     backend().keys(["Return"])
     return " + Enter"
 
@@ -1196,7 +1271,7 @@ def verify_html(w: dict, it: dict, html: str, text: str, was: str | None) -> tup
             ok, note = H.compare(html, text, f.get("value", ""), f.get("rows") or [], was)
         if (ok and "not verified" not in note) or time.monotonic() >= end:
             break
-        time.sleep(0.1)
+        rest(0.1)
     return ok, note, f
 
 
@@ -1264,7 +1339,7 @@ def take_field(w: dict, it: dict, nothing: str, terminal: str, multiline: bool =
         be.click(x, y)
         acted()
         for _ in range(10):  # the tree learns about the click a moment later
-            time.sleep(0.05)
+            rest(0.05)
             if "focused" in read_field(w, it).get("states", []):
                 break
 
@@ -1284,7 +1359,7 @@ def hold_focus(confirm) -> None:
     single look would still find the old state."""
     confirm()
     for _ in range(2):
-        time.sleep(0.1)
+        rest(0.1)
         confirm()
 
 
@@ -1350,7 +1425,7 @@ def set_field_keys(w: dict, it: dict, text: str, enter: bool) -> str:
         ok = not f.get("error") and not f.get("truncated") and same_text(f.get("value", ""), text, f.get("multiline", False))
         if ok or time.monotonic() >= end:
             break
-        time.sleep(0.1)
+        rest(0.1)
     if ok:
         note = "the value matches"
     elif f.get("error") or f.get("truncated"):
@@ -1658,7 +1733,7 @@ def set_field(w: dict, it: dict, text: str, html: str = "", enter: bool = False)
             except BackendError as e:
                 f = {"ok": False, "error": str(e)}
             if f.get("ok") is True:
-                time.sleep(0.1)
+                rest(0.1)
                 backend().keys(["Return"])
                 note += " + Enter"
             else:
@@ -1681,7 +1756,7 @@ def wait_active(w: dict, timeout: float = 1.0) -> bool:
     for _ in range(max(1, round(timeout / 0.1))):
         if is_active(w):
             return True
-        time.sleep(0.1)
+        rest(0.1)
     return is_active(w)
 
 
@@ -1862,6 +1937,10 @@ def batch(actions: list[dict], look: bool = True):
             except Exception as e:
                 log.append(f"{n}. ERROR in {name}: {e}. The remaining steps were skipped.")
                 break
+        HUMAN_STOP.check()  # no picture and no answer as if nothing happened
+    except STOP.Halt as e:
+        e.done = "\n".join([*log, *([f"{n}. {e.done}"] if e.done else [])])
+        raise
     finally:
         # every action and wait_for step already cleared _state["tree"], so the numbers expire here
         _state["batch"], _state["batch_tree"] = False, None
@@ -1925,7 +2004,7 @@ def wait_look(text: str = "", role: str = "", window: str = "", timeout: float =
     use_ocr = bool(text) and OCR.available()
     while True:
         check_cancel()
-        guard()
+        guard(waiting=True)
         elapsed = max(_wait_clock() - t0, napped)
         try:
             t = load_tree(window, text, role)
@@ -1997,7 +2076,7 @@ def wait_gone(text: str, role: str, window: str, timeout: float, region: tuple[i
         return []
     while True:
         check_cancel()
-        guard()
+        guard(waiting=True)
         try:
             items = look()
             missing, error = 0 if items else missing + 1, ""
@@ -2047,11 +2126,11 @@ def nap(seconds: float) -> None:
     per_guard = max(1, round(GUARD_POLL / NAP_SLICE))
     for i in range(1, math.ceil(seconds / NAP_SLICE) + 1):
         check_cancel()
-        time.sleep(min(NAP_SLICE, seconds))
+        rest(min(NAP_SLICE, seconds))
         seconds -= NAP_SLICE
         check_cancel()
         if i % per_guard == 0 or seconds <= 0:
-            guard()
+            guard(waiting=True)
 
 
 def check_wait(seconds, cap: float, where: str = "") -> None:
@@ -2072,11 +2151,7 @@ def resume() -> str:
         raise BackendError(f"the human is still active (input {idle / 1000:.1f} s ago): wait until they let go of "
                            "the mouse and keyboard, then call resume again")
     _state["paused"] = False
-    _state["t_act"] = time.monotonic()  # input before this moment is the human's handover
-    try:  # without an idle clock guard() compares the pointer: start from where the human left it
-        _state["last_pos"] = backend().cursor()
-    except Exception:
-        _state["last_pos"] = None
+    from_here()
     return "resumed"
 
 
@@ -2114,10 +2189,13 @@ def doctor() -> str:
     """Check that everything this machine needs is installed and allowed. The first line is the version.
     ✓ works, ? not verified (present but untested here), ✗ broken or missing."""
     rows: list[tuple[str, bool | None, str]] = []
-    be = None
+    be, stopped = None, STOP.blocked()
+    if stopped:
+        rows.append(("stop", False, stopped))
     try:
         be = backend()
         rows.append(("platform", True, be.name))
+        be.probe_allowed = not stopped
         rows += be.doctor()
     except Exception as e:
         rows.append(("backend", False, str(e)))
@@ -2217,9 +2295,12 @@ def install_shutdown_handlers() -> None:
 
 
 def main() -> None:
+    if sys.argv[1:] in (["stop"], ["unlock"]):  # a console script installed before cli.py existed ends up here
+        command(sys.argv[1:])
     install_shutdown_handlers()
     mcp.run()
 
 
 if __name__ == "__main__":
+    command(sys.argv[1:])
     main()

@@ -901,6 +901,7 @@ class WaylandBackend(Backend):
             for i in range(n):
                 if i:
                     time.sleep(0.08)
+                self.check_stop()
                 if self._vptr() is not None:
                     try:
                         self.button(button, True)
@@ -978,6 +979,7 @@ class WaylandBackend(Backend):
         # REL_WHEEL > 0 is up, REL_HWHEEL > 0 is right
         dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}[direction]
         for _ in range(n):
+            self.check_stop()
             self._ydo_checked("mousemove", "--wheel", "-x", str(dx), "-y", str(dy))
             time.sleep(0.02)
 
@@ -989,6 +991,7 @@ class WaylandBackend(Backend):
         for i, combo in enumerate(combos):
             if i:
                 time.sleep(0.06)
+            self.check_stop()
             if wtype:
                 self._run("wtype", *wtype_args(combo), *WTYPE_FLUSH, timeout=10)
             elif self._ydo_is_legacy():
@@ -1019,6 +1022,7 @@ class WaylandBackend(Backend):
             calls = wtype_text_calls(text) if not terminal else (
                 ([["--", plan[0][1]]] if plan[0][0] == "text" else []) + ([["-k", "Return"]] if enter else []))
             for args in calls:
+                self.check_stop()
                 tail = [] if "--" in args else WTYPE_FLUSH  # a call that ends with a key press
                 self._run("wtype", *args, *tail, timeout=max(10, len(text) / 20))
             return
@@ -1553,7 +1557,7 @@ class WaylandBackend(Backend):
             mouse = (None, f"dotool (not tested live on {self.compositor})" + unprobed)
         else:
             mouse = ((None, ydo_note + unprobed) if ydo_ok else (False, ydo_note))
-        if os.environ.get("DESKTOP_DOCTOR_PROBE") == "1" and mouse[0] is not False:
+        if self.may_probe() and mouse[0] is not False:
             probe = self._doctor_probe()
             rows.append(("mouse probe", *probe))
             mouse = (probe[0], mouse[1].replace(unprobed, ""))

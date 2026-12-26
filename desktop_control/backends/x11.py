@@ -366,11 +366,11 @@ class X11Backend(Backend):
             out.append(kc[0])
         return out
 
-    @staticmethod
-    def _repeat(xl: xlib.XDisplay, b: int, n: int, delay: float) -> None:
+    def _repeat(self, xl: xlib.XDisplay, b: int, n: int, delay: float) -> None:
         for i in range(n):
             if i:
                 time.sleep(delay)
+            self.check_stop()
             xl.button(b, True)
             xl.button(b, False)
 
@@ -462,6 +462,7 @@ class X11Backend(Backend):
         for i, (combo, codes) in enumerate(plan):
             if i:
                 time.sleep(KEY_GAP)
+            self.check_stop()
             if codes is None:
                 xl.sync()  # keep the order against the xdotool process
                 xdo("key", "--clearmodifiers", combo)
@@ -953,7 +954,7 @@ class X11Backend(Backend):
         """[(check, ok, detail)], ok True/False, or None when not verified. probe_mouse moves the real
         pointer (10 px and back); by default only when env DESKTOP_DOCTOR_PROBE=1."""
         if probe_mouse is None:
-            probe_mouse = os.environ.get("DESKTOP_DOCTOR_PROBE") == "1"
+            probe_mouse = self.may_probe()
         rows = [("X11 session", bool(os.environ.get("DISPLAY")),
                  f'DISPLAY={os.environ.get("DISPLAY")}, XDG_SESSION_TYPE={os.environ.get("XDG_SESSION_TYPE")}')]
         for tool, pkg in (("xdotool", "xdotool"), ("xclip", "xclip"), ("wmctrl", "wmctrl"), ("xprop", "x11-utils"),

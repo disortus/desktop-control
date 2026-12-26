@@ -54,6 +54,8 @@ Get fresh ones before the next `ui_click`.
 - **Human takeover.** If a tool says the human moved the mouse or used the keyboard, stop. Tell
   them what you were doing, and call `resume` only after they say so in the chat. Never call it
   on your own initiative.
+- **The human's stop.** "Stopped by the human" means stop working: say what was done and what was not, and wait.
+  Only the human runs `desktop-control unlock`; never run it yourself, in a shell or any other way.
 - **Errors are information, not obstacles.** "stale", "did not become active", "outside the screenshot",
   "could not confirm", "Enter was NOT pressed" mean the action did not happen or was not confirmed: look again
   (`screenshot`, `ui_find`) instead of retrying blindly or working around the check.
