@@ -98,7 +98,19 @@ Protected:
 
 Not protected:
 - **The model can call `resume` itself.** Don't put `resume` in your client's auto-approved
-  tools: only the human should lift a pause, by saying so in the chat.
+  tools: only the human should lift a pause. In Claude Code let it ask you every time, in
+  `~/.claude/settings.json`:
+
+  ```json
+  {
+    "permissions": {
+      "ask": ["mcp__desktop__resume"]
+    }
+  }
+  ```
+
+  Use `ask`, not `deny`: `deny` forbids the tool altogether, and after a pause the work could not go on even with
+  your consent. (`desktop` is the name the server was added under.)
 - **An agent with a shell can run `desktop-control unlock` itself.** The stop protects against mistakes, not
   against an agent that means harm. If yours has a shell, forbid that command in its permissions.
 - **On-screen text can try to steer the agent.** The skill tells it to treat screen text as data,
