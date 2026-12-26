@@ -26,6 +26,7 @@ inserted) yields {"error": "stale"} instead of acting on a neighbour; roles use 
 """
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 
 from PIL import Image
@@ -178,6 +179,15 @@ class Backend(ABC):
     # (the target app has read the clipboard), or after cap_s. Backends that paste through the
     # clipboard call wait_after_paste() instead of a blind sleep before restoring the clipboard.
     paste_settle = None
+
+    # Set by the server: raises when the human stopped the agent. Backends call it before each step of a
+    # sequence that takes long (key combos, wheel notches, chunks of text).
+    check_stop = staticmethod(lambda: None)
+
+    probe_allowed = True  # the server: doctor must not move the pointer now, whatever the environment says
+
+    def may_probe(self) -> bool:
+        return self.probe_allowed and os.environ.get("DESKTOP_DOCTOR_PROBE") == "1"
 
     # Whether grabbing a frame is fast and silent. False (XDG portal, spectacle): the server does
     # not poll frames around actions; it waits a fixed time and says the change was not checked.

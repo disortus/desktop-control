@@ -37,7 +37,7 @@ all = ["desktop-control[ocr,windows,macos]"]
 dev = ["pytest>=7", "pytest-timeout", "ruff"]
 
 [project.scripts]
-desktop-control = "desktop_control.server:main"
+desktop-control = "desktop_control.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/slager2/desktop-control"

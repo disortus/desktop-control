@@ -88,11 +88,31 @@ Protected:
   `& | < > ^ %`.
 - **Cancelling a request** in the client stops `batch` between steps and interrupts `wait`. After
   that, and on SIGTERM/SIGINT, every held mouse button and modifier is released.
+- **The human's stop.** `desktop-control stop` ends whatever the agent is doing and refuses every tool
+  except `doctor` until `desktop-control unlock`. No tool can lift it, `resume` included. See
+  [Stopping the agent](#stopping-the-agent).
+- **Read-only mode.** With `DESKTOP_READ_ONLY=1` or `desktop-control --read-only` the tools that act are not there at
+  all (`batch`, `launch` and `resume` included): the agent can only look. It never pauses, since there is nothing to
+  take over, and `doctor` does not move the mouse even with `DESKTOP_DOCTOR_PROBE=1`.
 - Tools carry MCP annotations: screenshots are read-only, clicks are destructive.
 
 Not protected:
 - **The model can call `resume` itself.** Don't put `resume` in your client's auto-approved
-  tools: only the human should lift a pause, by saying so in the chat.
+  tools: only the human should lift a pause. In Claude Code let it ask you every time, in
+  `~/.claude/settings.json`:
+
+  ```json
+  {
+    "permissions": {
+      "ask": ["mcp__desktop__resume"]
+    }
+  }
+  ```
+
+  Use `ask`, not `deny`: `deny` forbids the tool altogether, and after a pause the work could not go on even with
+  your consent. (`desktop` is the name the server was added under.)
+- **An agent with a shell can run `desktop-control unlock` itself.** The stop protects against mistakes, not
+  against an agent that means harm. If yours has a shell, forbid that command in its permissions.
 - **On-screen text can try to steer the agent.** The skill tells it to treat screen text as data,
   but that rests on the model following it.
 - A step that is already running when you cancel (one click, one paste) completes.
@@ -154,12 +174,46 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_SYSTEM_PYTHON` | `/usr/bin/python3` | Python that has `pyatspi` (the distro one) |
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
+| `DESKTOP_READ_ONLY` | off | `1`: only the tools that look. Off: empty, `0`, `false`, `no`, `off`; anything else counts as on |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 
 The screenshot caps exist because Claude's vision silently shrinks bigger images, and then every
 click lands in the wrong place. Portrait and stacked monitors hit this first. Opus 4.7 and newer
 accept larger images, so there you can raise the caps for sharper screenshots, for example
 `DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` with a larger `DESKTOP_SHOT_WIDTH`.
+
+### Stopping the agent
+
+```bash
+desktop-control stop      # stop at once; pressing it again changes nothing
+desktop-control unlock    # let the agent work again
+```
+
+These are two commands on purpose: with one toggle a double press would lift the stop.
+
+- A drag, a wait, a batch or a search ends within 0.2 s, and held buttons and modifiers are released. A drag that is cut
+  off drops what it carries where the pointer is.
+- One command already handed to a system tool finishes first (a `wtype` or `dotool` call; one `xdotool` call without
+  libX11). After a paste the server still gives the application up to 0.6 s to read the clipboard, but presses nothing.
+- The server keeps running and answers `Stopped by the human. Only they can run: desktop-control unlock`.
+- Moving the mouse during the stop does not put the agent on pause. After `unlock` it starts only when you have
+  not touched the mouse or keyboard for 3 s. A pause from before the stop stays: `resume` lifts that.
+- If you use the keyboard while the agent is working, the hotkey itself can be taken for a takeover a moment before
+  the stop arrives. Then, after `unlock`, the agent also asks you about `resume`.
+- The stop is a file, `desktop-control.stop`, in `$XDG_RUNTIME_DIR` and in the state directory
+  (`~/.local/state/desktop-control`, on Windows `%LOCALAPPDATA%\desktop-control`), because a hotkey and the server may
+  see different environments. It survives a reboot. If a place cannot be read, the server refuses to act.
+
+**Hotkeys in KDE:** System Settings → Shortcuts → Add New → Command or Script. Add two entries with the full
+paths, since a hotkey does not know your shell's `PATH`:
+
+| Command | For example |
+|---|---|
+| `/home/you/desktop-control/.venv/bin/desktop-control stop` | `Meta+Esc` |
+| `/home/you/desktop-control/.venv/bin/desktop-control unlock` | `Meta+Shift+U` |
+
+If `desktop-control stop` is unknown after an update, run the installer again. Try the stop once
+before you rely on it: `doctor` must then show `✗ stop`.
 
 ### The agent's cursor
 

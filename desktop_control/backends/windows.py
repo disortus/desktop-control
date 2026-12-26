@@ -458,6 +458,7 @@ class WindowsBackend(Backend):
             raise BackendError("direction: up, down, left or right")
         self.move(x, y)
         for _ in range(max(1, min(int(amount), 30))):
+            self.check_stop()
             self._send([self._mouse(spec[0], data=spec[1] * WHEEL_DELTA)])
             time.sleep(0.02)
 
@@ -482,6 +483,7 @@ class WindowsBackend(Backend):
         for i, (mods, vk) in enumerate(plans):
             if i:
                 time.sleep(0.06)
+            self.check_stop()
             seq = [m for m in mods if m != vk]
             down = [self._key(m, False) for m in seq] + [self._key(vk, False)]
             up = [self._key(vk, True)] + [self._key(m, True) for m in reversed(seq)]
@@ -533,6 +535,7 @@ class WindowsBackend(Backend):
         if press_return:
             groups.append((("vk", VK_RETURN, False), ("vk", VK_RETURN, True)))
         for specs in batch_groups(groups):
+            self.check_stop()
             self._send_specs(specs)
             time.sleep(0.005)
 
