@@ -1498,6 +1498,20 @@ class WaylandBackend(Backend):
         args = (item["path"], item["role"], item["name"], item.get("ref", "")) if item else ()
         return self._atspi(window, "field", *args)
 
+    def deny_scan(self, window: dict, names, point=None, hidden: bool = False) -> dict:
+        """Where boxes may count from the window's corner or from the screen's, both are taken: a button
+        may be found twice, never missed."""
+        ox, oy = window.get("cx", window["x"]), window.get("cy", window["y"])
+        points = [[point[0] - ox, point[1] - oy], list(point)] if point else []
+        if self.compositor == "sway" and "cx" in window:
+            points = points[:1]
+        r = self._atspi(window, "deny", stdin={"names": list(names), "points": points, "hidden": hidden})
+        if r.get("error"):
+            raise BackendError(r["error"])
+        moved = [{**i, "x": i["x"] + ox, "y": i["y"] + oy} for i in r["items"] if "x" in i]
+        r["items"] = moved if r.get("coords") == "window" else r["items"] + moved
+        return r
+
     def a11y_text(self, window: dict) -> str:
         r = self._atspi(window, "text")
         if r.get("error"):

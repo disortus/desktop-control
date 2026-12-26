@@ -94,6 +94,8 @@ Protected:
 - **Read-only mode.** With `DESKTOP_READ_ONLY=1` or `desktop-control --read-only` the tools that act are not there at
   all (`batch`, `launch` and `resume` included): the agent can only look. It never pauses, since there is nothing to
   take over, and `doctor` does not move the mouse even with `DESKTOP_DOCTOR_PROBE=1`.
+- **Buttons you name** in `DESKTOP_DENY_BUTTONS` are not pressed. This guards against mistakes only, see
+  [its limits](#buttons-the-agent-must-not-press).
 - Tools carry MCP annotations: screenshots are read-only, clicks are destructive.
 
 Not protected:
@@ -175,6 +177,7 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
 | `DESKTOP_READ_ONLY` | off | `1`: only the tools that look. Off: empty, `0`, `false`, `no`, `off`; anything else counts as on |
+| `DESKTOP_DENY_BUTTONS` | empty | Buttons the agent must not press, see [below](#buttons-the-agent-must-not-press) |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 | `DESKTOP_DENY_APPS` | empty | Apps closed to the agent, e.g. `keepassxc,bitwarden,1password,kwalletmanager` |
 | `DESKTOP_ALLOW_APPS` | empty | If set, only these apps are open to the agent, e.g. `zen,kate` |
@@ -244,6 +247,27 @@ What this does not protect:
 - **Panels, task switchers, notifications, tray menus**, and menus or tooltips that stick out of a closed window: they
   are not in the window list. A window that is fading out or see-through can also show what is behind it.
 - **An allowed terminal, file manager or launcher** can start and read anything.
+
+### Buttons the agent must not press
+
+`DESKTOP_DENY_BUTTONS=Применить,Удалить,Отправить` lets the agent fill in a form but not press the final button.
+**It is a safety net against mistakes, not full protection.** An icon button without a name, a keyboard shortcut of the
+site (`ctrl+Enter` in a multi-line editor, access keys) or autosave gets around it.
+
+- The whole name counts, without case, extra spaces and "...": `Применить` does not deny "Применить фильтр". For a part
+  of the name write `*Применить*`.
+- Checked before `ui_click`, `click`, `drag` (both ends), clicks on OCR text, and in every step of `batch`. The answer is
+  `blocked by DESKTOP_DENY_BUTTONS: "Применить"`.
+- Where the accessibility tree says nothing about a point, OCR reads the text around it. Without OCR such clicks are refused.
+- Return in any spelling (`Enter`, `KP_Enter`, `ctrl+Return`, `ctrl+m`, `ctrl+j`...) and space are refused on such a button and
+  when the focus is not known (this includes terminals without an accessibility tree). In a single-line field Return and
+  `enter=True` are refused while the window has a denied button, because Enter can send the form; that includes the
+  browser's address bar. A line break in `type_text` that goes out as a key counts as Return.
+- In browsers and Electron apps `F12` and `ctrl+shift+I/J/C/K` are refused: code in the console can press any button.
+- The list is read at the start; no tool can change it. `doctor` shows it.
+- Cost on X11 with a small page: about 25 ms per click, up to 0.35 s per Return or space, 0.5-0.8 s for the first click that
+  needs OCR. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
+- Checked in Chrome and GTK 3 on X11. On Wayland, Windows and macOS it is tested with mocks only.
 
 ### The agent's cursor
 

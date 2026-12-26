@@ -268,6 +268,7 @@ def _idle_reader():
 
 class X11Backend(Backend):
     name = "x11"
+    types_newlines = False  # the clipboard, in one paste
     doctor_covers_screenshot = True
     doctor_covers_takeover = True  # doctor() reports the libXss idle detector
     cursor_is_real = True  # xdotool getmouselocation reads the real pointer
@@ -903,6 +904,36 @@ class X11Backend(Backend):
 
     def a11y_field(self, window, item=None):
         return self._atspi(window, "field", *(self._item_args(item) if item else ()))
+
+    def deny_scan(self, window, names, point=None, hidden=False):
+        r = self._atspi(window, "deny", req={"names": list(names), "points": [list(point)] if point else [], "hidden": hidden})
+        if r.get("error"):
+            raise BackendError(r["error"])
+        return r
+
+    def windows_at(self, x, y):
+        """The X server knows which window gets a click. A menu (not managed by the window manager)
+        comes with the windows of its process, whose tree may hold it."""
+        xl = self._x()
+        if xl is None:
+            return super().windows_at(x, y)
+        managed, chain = set(xl.client_list() or ()), xl.windows_at(x, y)
+        wid = next((c for c in reversed(chain) if c in managed), None)
+        rows = self.windows()
+        if wid is not None:
+            row = next((w for w in rows if int(w["id"], 16) == wid), None)
+            return [row or self._bare_row(xl, wid)]
+        if not chain:
+            return []
+        menu = self._bare_row(xl, next((c for c in chain if xl.prop_ints(c, "_NET_WM_PID")), chain[0]))
+        return [{**menu, "popup": True}] + [w for w in rows if menu["pid"] and w["pid"] == menu["pid"] and not w["hidden"]]
+
+    @staticmethod
+    def _bare_row(xl: xlib.XDisplay, w: int) -> dict:
+        g = xl.geometry(w) or (0, 0, 0, 0)
+        return {"id": f"0x{w:08x}", "title": sanitize(xl.prop_text(w, "_NET_WM_NAME") or xl.prop_text(w, "WM_NAME") or ""),
+                "app": "", "pid": int((xl.prop_ints(w, "_NET_WM_PID") or [0])[0]), "x": g[0], "y": g[1], "w": g[2], "h": g[3],
+                "active": False, "hidden": False, "desk": 0}
 
     def a11y_text(self, window):
         r = self._atspi(window, "text")
