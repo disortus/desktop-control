@@ -155,11 +155,41 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
+| `DESKTOP_DENY_APPS` | empty | Apps closed to the agent, e.g. `keepassxc,bitwarden,1password,kwalletmanager` |
+| `DESKTOP_ALLOW_APPS` | empty | If set, only these apps are open to the agent, e.g. `zen,kate` |
 
 The screenshot caps exist because Claude's vision silently shrinks bigger images, and then every
 click lands in the wrong place. Portrait and stacked monitors hit this first. Opus 4.7 and newer
 accept larger images, so there you can raise the caps for sharper screenshots, for example
 `DESKTOP_SHOT_MAX_EDGE=2576 DESKTOP_SHOT_MAX_PIXELS=3750000` with a larger `DESKTOP_SHOT_WIDTH`.
+
+### Apps the agent may not use
+
+`DESKTOP_DENY_APPS` and `DESKTOP_ALLOW_APPS` take app names as `list_windows` shows them, separated by commas, in any
+case: the whole name or a part between dots (`kate` means `org.kde.kate`, but not `skate`). A deny beats an allow.
+Window titles never count, because a web page picks its own title. For an app that is closed to the agent:
+
+- **Mouse:** refused where its window is on top; for `drag` the whole way counts. **Keyboard:** refused while it is
+  active, checked before every key.
+- **Elements, `read_text`, `wait_for`, `focus_window`, `launch`:** refused.
+- **Pictures and OCR:** its windows are black, and changes under the black are not reported. `[hidden]` stands for
+  the title everywhere.
+- **What is not known is refused:** no window list means no pictures and no clicks. With an allow list, that
+  includes a click on the desktop or a panel.
+- **An allow list also refuses keys that lead to other apps:** `super` with anything, `alt+Tab`, `alt+F2`, `alt+space`,
+  `alt+F3`, `ctrl+Escape`, `ctrl+alt+` anything; on macOS `cmd+Tab` and `cmd+space`. Such a list is never complete, and
+  keys can be reassigned. So after every `key` the active window is checked: if it is closed to the agent, `batch` stops.
+
+Black covers only the visible part of a window where the window order is known: X11, and KDE if KWin tells it.
+Elsewhere the whole rectangle is black, also where an allowed window lies on top. Tried on X11 (metacity) and sway,
+**not on KDE, GNOME, Hyprland, Windows or macOS**.
+
+What this does not protect:
+
+- **Password extensions inside a browser** belong to the browser's window.
+- **Panels, task switchers, notifications, tray menus**, and menus or tooltips that stick out of a closed window: they
+  are not in the window list. A window that is fading out or see-through can also show what is behind it.
+- **An allowed terminal, file manager or launcher** can start and read anything.
 
 ### The agent's cursor
 
