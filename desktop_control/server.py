@@ -64,6 +64,7 @@ NOISE_GAP = 0.025  # seconds between the two before-frames (background-noise mas
 SLOW_FRAMES_SETTLE = 0.35  # seconds: the fixed wait when frames are too costly to poll
 MAX_BATCH = 50  # actions in one batch
 MAX_REPEAT = 50  # key(repeat=...)
+MAX_HOLD = 5000  # key(hold_ms=...)
 MAX_WAIT = 30.0  # wait(seconds=...)
 MAX_BATCH_WAIT = 10.0  # a wait step inside batch
 MAX_BATCH_WAITS = 60.0  # all wait and wait_for steps of one batch together
@@ -445,16 +446,26 @@ def guard() -> None:
     touched = False
     if idle is not None:
         touched = idle / 1000 < since - 0.4
-    elif _state["last_pos"] is not None and getattr(be, "cursor_is_real", True):
-        try:
-            x, y = be.cursor()
-            lx, ly = _state["last_pos"]
-            touched = abs(x - lx) > 25 or abs(y - ly) > 25
-        except Exception:
-            pass
+    else:
+        touched = pointer_moved()
     if touched:
-        _state["paused"] = True
-        raise BackendError("Paused: the human touched the mouse or keyboard. Ask them, then call resume.")
+        taken_over()
+
+
+def pointer_moved() -> bool:
+    """Whether the pointer is away from where we left it (False if this cannot be told)."""
+    if _state["last_pos"] is None or not getattr(backend(), "cursor_is_real", True):
+        return False
+    try:
+        (x, y), (lx, ly) = backend().cursor(), _state["last_pos"]
+        return abs(x - lx) > 25 or abs(y - ly) > 25
+    except Exception:
+        return False
+
+
+def taken_over() -> typing.NoReturn:
+    _state["paused"] = True
+    raise BackendError("Paused: the human touched the mouse or keyboard. Ask them, then call resume.")
 
 
 def guard_blind() -> bool:
@@ -1413,14 +1424,24 @@ def clip_notes():
         notes.append(f"; {note}")
 
 
+def check_hold(hold_ms: int, repeat: int, combo: str) -> None:
+    if not 0 <= hold_ms <= MAX_HOLD:
+        raise BackendError(f"hold_ms must be 0 to {MAX_HOLD}, not {hold_ms}: nothing pressed")
+    if hold_ms and (repeat != 1 or len(combo.split()) != 1):
+        raise BackendError("hold_ms holds one key or combo, without repeat: nothing pressed")
+
+
 @tool(ACT)
-def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks: bool = False):
+def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks: bool = False, hold_ms: int = 0):
     """Press keys: "Return", "Escape", "ctrl+l", "alt+Tab", "super", "ctrl+shift+t", "F5".
     Space-separated keys are pressed in order: "Down Down Return". Aliases like enter, esc,
     pgdn, cmd, win work. repeat (1-50) repeats the whole sequence. Unknown names raise an error.
     window: id or part of title/app name; when given, that window is brought forward first and no
     key is pressed if it does not become active (empty = the focused window). look=True returns a
-    screenshot after; marks=True numbers it for ui_click."""
+    screenshot after; marks=True numbers it for ui_click.
+    hold_ms: keep one key or combo down for that long, up to 5000 ms (not with repeat; a letter then repeats itself
+    as on a real keyboard). It is released also on an error, a cancellation or a human takeover. Linux only."""
+    check_hold(hold_ms, repeat, combo)
     if not 1 <= repeat <= MAX_REPEAT:
         raise BackendError(f"repeat must be 1 to {MAX_REPEAT}, not {repeat}: nothing pressed")
     try:
@@ -1428,6 +1449,12 @@ def key(combo: str, repeat: int = 1, look: bool = False, window: str = "", marks
     except ValueError as e:
         raise BackendError(str(e))
     before("key", window)
+    if hold_ms:
+        def held():  # the system repeats a held key and restarts the idle clock with it: only the mouse tells of the human
+            acted()
+            nap(hold_ms / 1000, lambda: pointer_moved() and taken_over())
+        backend().hold(combos[0], hold_ms, held)
+        return after(look, f"held {combos[0]} for {hold_ms} ms", marks)
     backend().keys(combos * repeat)
     return after(look, f"pressed {' '.join(combos)}" + (f" ×{repeat}" if repeat > 1 else ""), marks)
 
@@ -1897,6 +1924,8 @@ def check_batch(actions) -> None:
                 check_text(args.get("text"), args.get("html", ""))
             elif name == "type_text":
                 check_html(args.get("html", ""))
+            elif name == "key":
+                check_hold(args.get("hold_ms", 0), args.get("repeat", 1), args["combo"])
             elif name == "window_action":
                 W.check(*(args.get(k) for k in ("window", "action", "x", "y", "width", "height")))
             elif name == "wait_for":
@@ -2143,9 +2172,10 @@ GUARD_POLL = 0.3  # how often a wait checks for the human
 NAP_SLICE = 0.1  # how often a wait checks for cancellation
 
 
-def nap(seconds: float) -> None:
+def nap(seconds: float, check=None) -> None:
     """Sleep in small slices: stop on cancellation (Cancelled) and, every GUARD_POLL seconds, on a
-    human takeover (BackendError)."""
+    human takeover (BackendError), which check() tells (default: guard)."""
+    check = check or guard
     per_guard = max(1, round(GUARD_POLL / NAP_SLICE))
     for i in range(1, math.ceil(seconds / NAP_SLICE) + 1):
         check_cancel()
@@ -2153,7 +2183,7 @@ def nap(seconds: float) -> None:
         seconds -= NAP_SLICE
         check_cancel()
         if i % per_guard == 0 or seconds <= 0:
-            guard()
+            check()
 
 
 def check_wait(seconds, cap: float, where: str = "") -> None:

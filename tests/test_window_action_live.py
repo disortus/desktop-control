@@ -46,10 +46,11 @@ print("bye", flush=True)
 
 @pytest.fixture
 def window(request):
+    if subprocess.run([SYS_PY, "-c", "import gi; gi.require_version('Gtk', '3.0')"], capture_output=True).returncode:
+        pytest.skip("no GTK 3")
     p = subprocess.Popen([SYS_PY, "-c", WIN, getattr(request, "param", "plain")], stdout=subprocess.PIPE, text=True)
     try:
-        if p.stdout.readline().strip() != "ready":
-            pytest.skip("no GTK 3")
+        assert p.stdout.readline().strip() == "ready"
         server.set_backend(None)
         yield p
     finally:

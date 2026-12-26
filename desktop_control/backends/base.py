@@ -88,6 +88,10 @@ class Backend(ABC):
     def keys(self, combos: list[str]) -> None:
         """Press each combo in order, e.g. ["ctrl+l"], ["Down", "Down", "Return"]."""
 
+    def hold(self, combo: str, ms: int, wait) -> None:
+        """Press one combo, call wait() (it takes about ms and may raise), release. The release always happens."""
+        raise BackendError(f"{self.name}: holding a key is not supported")
+
     @abstractmethod
     def type_text(self, text: str) -> None:
         """Type arbitrary Unicode into the focused control. May use the clipboard; if so it must

@@ -183,6 +183,23 @@ def wtype_args(combo: str) -> list[str]:
     return args
 
 
+def wtype_hold_args(combo: str, ms: int) -> list[str]:
+    """The combo held for ms by wtype itself, so it lets go even if nobody is left to stop it."""
+    mods, key = _split(combo)
+    if key in MODIFIERS:
+        mods, down, up = [*mods, key], [], []
+    else:
+        one = wtype_args(key)  # checks the name
+        if one[0] != "-k":
+            raise BackendError(f'the key "{key}" cannot be held')
+        down, up = ["-P", one[1]], ["-p", one[1]]
+    bad = [m for m in mods if m not in WTYPE_MODS]
+    if bad:
+        raise BackendError(f'unknown modifier "{bad[0]}"')
+    return ([a for m in mods for a in ("-M", WTYPE_MODS[m])] + down + ["-s", str(ms)] + up
+            + [a for m in reversed(mods) for a in ("-m", WTYPE_MODS[m])])
+
+
 def wtype_text_calls(text: str) -> list[list[str]]:
     """type_text through wtype -> argument lists, one wtype run each. Text goes after "--" (so a
     leading "-" is not an option), which must end a run; keys before it: "\n" is Shift+Enter, "\t"
@@ -999,6 +1016,38 @@ class WaylandBackend(Backend):
             else:
                 self._ydo_checked("key", *ydotool_key_args(combo))
 
+    _down: tuple[int, ...] = ()  # key codes that hold() keeps down right now (ydotool)
+
+    def hold(self, combo: str, ms: int, wait) -> None:
+        if self._use_wtype():
+            cmd = ["wtype", *wtype_hold_args(combo, ms), *WTYPE_FLUSH]
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                raise BackendError(f"wtype failed to start: {e}")
+            self._wtype_holder = p
+            try:
+                wait()
+                if p.wait(timeout=2):
+                    raise BackendError(f"wtype failed (code {p.returncode}): the key may not have been held")
+            except subprocess.TimeoutExpired:
+                raise BackendError("wtype did not finish in time: it was stopped")
+            finally:
+                if p.poll() is None:
+                    self._wtype_release(p)
+                self._wtype_holder = None
+            return
+        if self._ydo_is_legacy():
+            raise BackendError("ydotool 0.1.x cannot hold a key: install ydotool >= 1.0 or wtype")
+        codes = keycodes(combo)
+        self._down = tuple(codes)
+        try:
+            self._ydo_checked("key", *[f"{c}:1" for c in codes])
+            wait()
+        finally:
+            self._down = ()
+            self._ydo_checked("key", *[f"{c}:0" for c in reversed(codes)])
+
     def type_text(self, text: str) -> None:
         """Newline contract (as on Windows/macOS): "\n" is Shift+Enter, "\t" is Tab, "\r\n"/"\r" are
         one "\n". In a terminal (wtype and paste paths alike) only one trailing "\n" is allowed and
@@ -1486,7 +1535,7 @@ class WaylandBackend(Backend):
         """Release every button and modifier we may hold (shutdown, SIGTERM mid-drag). Never raises.
         Only through tools that could have pressed something: no dotool is started just for this."""
         mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
-        steps = []
+        steps, down = [], self._down
         if self._pointer is not None:
             steps.append(self._pointer.release)
         if self._wtype_holder is not None:
@@ -1501,7 +1550,7 @@ class WaylandBackend(Backend):
                                                 timeout=3, check=False) for n in (1, 2, 3)]
             if self._has("ydotool") and not self._ydo_is_legacy():
                 steps += [lambda c=c: self._ydo_checked("click", c) for c in ("0x80", "0x81", "0x82")]
-                steps.append(lambda: self._ydo_checked("key", *[f"{c}:0" for c in mods]))
+                steps.append(lambda: self._ydo_checked("key", *[f"{c}:0" for c in (*down, *mods)]))
         except Exception:
             pass
         for step in steps:

@@ -425,13 +425,44 @@ class X11Backend(Backend):
         b = str(SCROLL[direction])
         xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
 
-    def keys(self, combos: list[str]) -> None:
-        for c in combos:  # validate first so nothing half-happens
+    @staticmethod
+    def _check_combos(combos: list[str]) -> None:
+        for c in combos:
             mods, k = split(c)
             for m in mods:
                 if m not in X_KEYS:
                     raise BackendError(f"unknown modifier {m}")
             check_key(k)
+
+    _down: tuple[int, ...] = ()  # keycodes that hold() keeps down right now
+
+    def hold(self, combo: str, ms: int, wait) -> None:
+        self._check_combos([combo])
+        xl = self._x()
+        codes = xl and self._resolve(xl, combo)
+        if not codes:
+            try:
+                xdo("keydown", combo)
+                wait()
+            finally:
+                xdo("keyup", combo)
+            return
+        for kc in xl.pressed_keycodes() & xl.modifier_keycodes():  # as in _xtest_keys
+            xl.key(kc, False)
+        self._down = tuple(codes)
+        try:
+            for kc in codes:
+                xl.key(kc, True)
+            xl.sync()
+            wait()
+        finally:
+            for kc in reversed(codes):
+                xl.key(kc, False)
+            xl.sync()
+            self._down = ()
+
+    def keys(self, combos: list[str]) -> None:
+        self._check_combos(combos)  # first, so nothing half-happens
         xl = self._x()
         if xl is None:
             xdo("key", "--clearmodifiers", "--delay", "60", *combos)
@@ -963,7 +994,7 @@ class X11Backend(Backend):
             try:
                 for b in (1, 2, 3):
                     xl.button(b, False)  # the server drops releases of buttons/keys that are not down
-                for kc in xl.modifier_keycodes():
+                for kc in {*self._down, *xl.modifier_keycodes()}:
                     xl.key(kc, False)
                 xl.sync()
                 return
