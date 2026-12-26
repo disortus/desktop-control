@@ -197,8 +197,9 @@ class DenyButtons:
         if last is not None:
             time.sleep(min(LAG, max(0.0, LAG - (time.monotonic() - last))))
 
-    def press(self, be, combos: list[str], last=lambda: None, acted=lambda: None, check=lambda: None) -> None:
-        """be.keys(combos), stopping before the first one that would press a denied button. last(): when
+    def press(self, be, combos: list[str], last=lambda: None, acted=lambda: None, check=lambda: None,
+              send=None) -> None:
+        """be.keys(combos) (or send(combos)), stopping before the first one that would press a denied button. last(): when
         our previous input was; acted(): told about each part pressed; check(): raises on a cancel."""
         kinds = [kind_of(c) for c in combos]
         if "tools" in kinds:
@@ -213,7 +214,7 @@ class DenyButtons:
                 continue
             if i > done:
                 check()
-                be.keys(combos[done:i])
+                (send or be.keys)(combos[done:i])
                 acted()
                 done = i
             if kind != "end":

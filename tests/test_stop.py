@@ -180,7 +180,7 @@ def test_without_arguments_the_server_starts(monkeypatch):
 # ---------------- the server under a stop ----------------
 
 SAMPLE = {"x": 1, "y": 1, "x0": 1, "y0": 1, "x1": 5, "y1": 5, "text": "a", "combo": "a", "window": "w", "app": "a",
-          "actions": [{"tool": "wait"}]}
+          "actions": [{"tool": "wait"}], "action": "close"}
 
 
 def registered():

@@ -91,6 +91,10 @@ class Backend(ABC):
     def keys(self, combos: list[str]) -> None:
         """Press each combo in order, e.g. ["ctrl+l"], ["Down", "Down", "Return"]."""
 
+    def hold(self, combo: str, ms: int, wait) -> None:
+        """Press one combo, call wait() (it takes about ms and may raise), release. The release always happens."""
+        raise BackendError(f"{self.name}: holding a key is not supported")
+
     @abstractmethod
     def type_text(self, text: str) -> None:
         """Type arbitrary Unicode into the focused control. May use the clipboard; if so it must
@@ -102,6 +106,14 @@ class Backend(ABC):
         active window. confirm() is called right before the paste key: if it raises, nothing is
         pasted. Returns a warning for the reply ("" if none)."""
         raise BackendError(f"{self.name}: pasting HTML is not supported, nothing was pasted")
+
+    def clip_read(self) -> str | None:
+        """The clipboard's text, None if it is empty. Raises for a secret (SECRET_HINT) and for other content."""
+        raise BackendError(f"{self.name}: the clipboard tool is not supported")
+
+    def clip_write(self, text: str) -> None:
+        """Put text on the clipboard ("" clears it) and read it back; raises if it is not there."""
+        raise BackendError(f"{self.name}: the clipboard tool is not supported")
 
     def is_terminal(self, window: dict) -> bool:
         """Whether this window belongs to a terminal emulator."""
@@ -140,6 +152,16 @@ class Backend(ABC):
     @abstractmethod
     def focus(self, window: dict) -> None:
         """Raise, un-minimize and focus."""
+
+    def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
+        """Ask for close (softly: the app may ask about unsaved work, its process is never killed), minimize,
+        maximize, restore (out of minimized if the window is, else out of maximized), move (box = x, y as in
+        windows()) or resize (box = w, h). The caller looks whether it happened."""
+        raise BackendError(f"{self.name}: window actions are not supported")
+
+    def window_maximized(self, window: dict) -> bool | None:
+        """None: not known on this system."""
+        return None
 
     @abstractmethod
     def launch(self, app: str, accessibility: bool = True) -> str:

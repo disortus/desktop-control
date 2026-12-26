@@ -65,7 +65,7 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
-from .. import desktop_entry
+from .. import clipboard, desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
@@ -181,6 +181,23 @@ def wtype_args(combo: str) -> list[str]:
     for m in reversed(mods):
         args += ["-m", WTYPE_MODS[m]]
     return args
+
+
+def wtype_hold_args(combo: str, ms: int) -> list[str]:
+    """The combo held for ms by wtype itself, so it lets go even if nobody is left to stop it."""
+    mods, key = _split(combo)
+    if key in MODIFIERS:
+        mods, down, up = [*mods, key], [], []
+    else:
+        one = wtype_args(key)  # checks the name
+        if one[0] != "-k":
+            raise BackendError(f'the key "{key}" cannot be held')
+        down, up = ["-P", one[1]], ["-p", one[1]]
+    bad = [m for m in mods if m not in WTYPE_MODS]
+    if bad:
+        raise BackendError(f'unknown modifier "{bad[0]}"')
+    return ([a for m in mods for a in ("-M", WTYPE_MODS[m])] + down + ["-s", str(ms)] + up
+            + [a for m in reversed(mods) for a in ("-m", WTYPE_MODS[m])])
 
 
 def wtype_text_calls(text: str) -> list[list[str]]:
@@ -308,6 +325,9 @@ def parse_sway_tree(tree: dict) -> list[dict]:
                    "active": bool(node.get("focused")),
                    "hidden": ws_name == "__i3_scratch" or node.get("visible") is False,
                    "desk": -1 if ws_name == "__i3_scratch" else int(ws_num or 0)}
+            if node["type"] == "floating_con":
+                win["floating"] = True
+                win["bar"] = (node.get("deco_rect") or {}).get("height", 0)  # its title bar, above the rect
             wr = node.get("window_rect")
             if wr:  # the client surface inside the container (past border and title bar)
                 win["cx"], win["cy"] = win["x"] + wr.get("x", 0), win["y"] + wr.get("y", 0)
@@ -1047,6 +1067,38 @@ class WaylandBackend(Backend):
             else:
                 self._ydo_checked("key", *ydotool_key_args(combo))
 
+    _down: tuple[int, ...] = ()  # key codes that hold() keeps down right now (ydotool)
+
+    def hold(self, combo: str, ms: int, wait) -> None:
+        if self._use_wtype():
+            cmd = ["wtype", *wtype_hold_args(combo, ms), *WTYPE_FLUSH]
+            try:
+                p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                raise BackendError(f"wtype failed to start: {e}")
+            self._wtype_holder = p
+            try:
+                wait()
+                if p.wait(timeout=2):
+                    raise BackendError(f"wtype failed (code {p.returncode}): the key may not have been held")
+            except subprocess.TimeoutExpired:
+                raise BackendError("wtype did not finish in time: it was stopped")
+            finally:
+                if p.poll() is None:
+                    self._wtype_release(p)
+                self._wtype_holder = None
+            return
+        if self._ydo_is_legacy():
+            raise BackendError("ydotool 0.1.x cannot hold a key: install ydotool >= 1.0 or wtype")
+        codes = keycodes(combo)
+        self._down = tuple(codes)
+        try:
+            self._ydo_checked("key", *[f"{c}:1" for c in codes])
+            wait()
+        finally:
+            self._down = ()
+            self._ydo_checked("key", *[f"{c}:0" for c in reversed(codes)])
+
     def type_text(self, text: str) -> None:
         """Newline contract (as on Windows/macOS): "\n" is Shift+Enter, "\t" is Tab, "\r\n"/"\r" are
         one "\n". In a terminal (wtype and paste paths alike) only one trailing "\n" is allowed and
@@ -1142,6 +1194,30 @@ class WaylandBackend(Backend):
 
     def is_terminal(self, window: dict) -> bool:
         return self._paste_combo_for(str(window.get("app", "")).casefold()) is not None
+
+    def clip_read(self) -> str | None:
+        def types() -> list[str]:
+            try:
+                return self._run("wl-paste", "--list-types", timeout=2).decode().split("\n")
+            except BackendError as e:
+                if any(t in str(e) for t in ("Nothing is copied", "No selection")):
+                    return []
+                raise
+        return clipboard.read(lambda: [t for t in types() if t], self._clip_bytes)
+
+    def _clip_bytes(self, mime: str) -> bytes:
+        return self._run("wl-paste", "--no-newline", "--type", mime, timeout=3)
+
+    def clip_write(self, text: str) -> None:
+        data = text.encode("utf-8", "replace")
+        if data:
+            self._clip_set(data, [])
+            ok = self._clip_bytes("text/plain;charset=utf-8") == data
+        else:
+            self._run("wl-copy", "--clear", timeout=3)
+            ok = not self.clip_read()
+        if not ok:
+            raise BackendError("copying is NOT confirmed: the clipboard holds something else now")
 
     def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str], mime: str = "", ours=None) -> None:
         """Put the saved clipboard back if it still holds our text (else someone copied since): ours()
@@ -1403,6 +1479,37 @@ class WaylandBackend(Backend):
         else:
             raise BackendError(f"window activation is not supported on {self.compositor}")
 
+    def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
+        wid, two = str(window["id"]), [str(v) for v in box or ()]
+        if self.compositor == "kde" and self._has("kdotool"):  # not tried on a real KDE yet
+            state = "minimized" if window["hidden"] else "maximized"
+            cmd = {"close": ("windowclose", wid), "minimize": ("windowminimize", wid),
+                   "maximize": ("windowstate", "--add", "maximized", wid), "restore": ("windowstate", "--remove", state, wid),
+                   "move": ("windowmove", wid, *two), "resize": ("windowsize", wid, *two)}[action]
+            self._run("kdotool", *cmd, timeout=5)
+        elif self.compositor == "sway":
+            if action in ("minimize", "maximize", "restore"):
+                raise BackendError(f"sway has no {action}: nothing was done")
+            if action != "close" and not window.get("floating"):
+                raise BackendError(f"sway places tiled windows itself, only a floating one can be {action}d: nothing was done")
+            cmd = "kill"  # which asks the app to close
+            if box:  # sway counts the title bar in, the window's rect does not; it resizes around the center
+                x, y = box if action == "move" else (window["x"], window["y"])
+                cmd = f"move absolute position {x} {y - window['bar']}"
+                if action == "resize":
+                    cmd = f"resize set {box[0]} px {box[1] + window['bar']} px, {cmd}"
+            self._run("swaymsg", f"[con_id={int(wid)}] {cmd}", timeout=5)
+        else:
+            raise BackendError(f"window actions are not supported on {self.compositor}"
+                               + (" without kdotool" if self.compositor == "kde" else ""))
+
+    def window_maximized(self, window: dict) -> bool | None:
+        info = (self._kwin_info(str(window["id"])) if self.compositor == "kde" else None) or {}
+        both = [info.get(k) for k in ("maximizeHorizontal", "maximizeVertical")]
+        if None in both:
+            return None
+        return all(v is True or (v is not False and str(v).split()[-1:] not in ([], ["0"])) for v in both)
+
     # ---------------- launch ----------------
     def launch(self, app: str, accessibility: bool = True) -> str:
         """accessibility=True also sets ACCESSIBILITY_ENABLED=1 and GNOME_ACCESSIBILITY=1 for the new
@@ -1523,7 +1630,7 @@ class WaylandBackend(Backend):
         """Release every button and modifier we may hold (shutdown, SIGTERM mid-drag). Never raises.
         Only through tools that could have pressed something: no dotool is started just for this."""
         mods = [EVDEV[m] for m in ("super", "alt", "shift", "ctrl")]
-        steps = []
+        steps, down = [], self._down
         if self._pointer is not None:
             steps.append(self._pointer.release)
         if self._wtype_holder is not None:
@@ -1538,7 +1645,7 @@ class WaylandBackend(Backend):
                                                 timeout=3, check=False) for n in (1, 2, 3)]
             if self._has("ydotool") and not self._ydo_is_legacy():
                 steps += [lambda c=c: self._ydo_checked("click", c) for c in ("0x80", "0x81", "0x82")]
-                steps.append(lambda: self._ydo_checked("key", *[f"{c}:0" for c in mods]))
+                steps.append(lambda: self._ydo_checked("key", *[f"{c}:0" for c in (*down, *mods)]))
         except Exception:
             pass
         for step in steps:

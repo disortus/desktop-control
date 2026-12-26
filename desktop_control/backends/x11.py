@@ -26,7 +26,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .. import desktop_entry
+from .. import clipboard, desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
@@ -426,13 +426,44 @@ class X11Backend(Backend):
         b = str(SCROLL[direction])
         xdo("mousemove", str(x), str(y), "click", "--repeat", str(max(1, min(amount, 30))), "--delay", "30", b)
 
-    def keys(self, combos: list[str]) -> None:
-        for c in combos:  # validate first so nothing half-happens
+    @staticmethod
+    def _check_combos(combos: list[str]) -> None:
+        for c in combos:
             mods, k = split(c)
             for m in mods:
                 if m not in X_KEYS:
                     raise BackendError(f"unknown modifier {m}")
             check_key(k)
+
+    _down: tuple[int, ...] = ()  # keycodes that hold() keeps down right now
+
+    def hold(self, combo: str, ms: int, wait) -> None:
+        self._check_combos([combo])
+        xl = self._x()
+        codes = xl and self._resolve(xl, combo)
+        if not codes:
+            try:
+                xdo("keydown", combo)
+                wait()
+            finally:
+                xdo("keyup", combo)
+            return
+        for kc in xl.pressed_keycodes() & xl.modifier_keycodes():  # as in _xtest_keys
+            xl.key(kc, False)
+        self._down = tuple(codes)
+        try:
+            for kc in codes:
+                xl.key(kc, True)
+            xl.sync()
+            wait()
+        finally:
+            for kc in reversed(codes):
+                xl.key(kc, False)
+            xl.sync()
+            self._down = ()
+
+    def keys(self, combos: list[str]) -> None:
+        self._check_combos(combos)  # first, so nothing half-happens
         xl = self._x()
         if xl is None:
             xdo("key", "--clearmodifiers", "--delay", "60", *combos)
@@ -505,6 +536,38 @@ class X11Backend(Backend):
                 except subprocess.TimeoutExpired:
                     return None
         return None
+
+    def clip_read(self) -> str | None:
+        def types() -> list[str]:
+            try:
+                return run("xclip", "-selection", "clipboard", "-o", "-t", "TARGETS", timeout=2).split()
+            except BackendError as e:
+                if "not available" in str(e):  # xclip's words for a clipboard nobody owns
+                    return []
+                raise
+        return clipboard.read(types, self._clip_bytes)
+
+    @staticmethod
+    def _clip_bytes(target: str) -> bytes:
+        try:
+            p = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", target], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            raise BackendError("the program that owns the clipboard did not give its text")
+        if p.returncode:
+            raise BackendError("the clipboard changed while it was read: try again")
+        return p.stdout
+
+    def clip_write(self, text: str) -> None:
+        data = text.encode("utf-8", "replace")
+        try:
+            self._clip_set(data)
+        except FileNotFoundError:
+            raise BackendError("xclip is not installed, run doctor")
+        except subprocess.SubprocessError:
+            raise BackendError("xclip did not take the text: nothing was copied")
+        if self._clip_bytes("UTF8_STRING") != data:
+            raise BackendError("copying is NOT confirmed: the clipboard holds something else now")
 
     def type_text(self, text: str) -> None:
         if not text:
@@ -818,6 +881,39 @@ class X11Backend(Backend):
         except BackendError:  # wmctrl can crash on odd windows; xdotool sends the same EWMH request
             xdo("windowactivate", "--sync", str(int(window["id"], 16)))
 
+    def _states(self, window: dict, prop: str) -> list[str] | None:
+        """The atoms of a window property, None if they cannot be read."""
+        xl = self._x()
+        if xl:
+            return xl.prop_atoms(int(window["id"], 16), prop)
+        try:
+            out = run("xprop", "-id", window["id"], prop, timeout=2)
+        except BackendError:
+            return None
+        return re.findall(r"\w+", out.partition("=")[2] or out.partition("protocols")[2])
+
+    def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
+        wid = window["id"]
+        if action == "close":
+            # without this protocol the window manager would cut the program's connection: a kill
+            if "WM_DELETE_WINDOW" not in (self._states(window, "WM_PROTOCOLS") or []):
+                raise BackendError(f'window "{window["title"]}" cannot be asked to close, only killed: nothing was done')
+            run("wmctrl", "-ic", wid)
+        elif action == "minimize":
+            xdo("windowminimize", str(int(wid, 16)))
+        elif action == "restore" and window["hidden"]:
+            self.focus(window)
+        elif action in ("maximize", "restore"):
+            run("wmctrl", "-ir", wid, "-b", ("add" if action == "maximize" else "remove") + ",maximized_vert,maximized_horz")
+        elif action == "move":  # gravity 10 (static): the place of the window itself, not of its frame
+            run("wmctrl", "-ir", wid, "-e", f"10,{box[0]},{box[1]},-1,-1")
+        else:
+            run("wmctrl", "-ir", wid, "-e", f"0,-1,-1,{box[0]},{box[1]}")
+
+    def window_maximized(self, window: dict) -> bool | None:
+        states = self._states(window, "_NET_WM_STATE")
+        return None if states is None else {"_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ"} <= set(states)
+
     def launch(self, app: str, accessibility: bool = True) -> str:
         if "://" in app or app.startswith(("/", "~")):
             spawn("xdg-open", os.path.expanduser(app))
@@ -949,7 +1045,7 @@ class X11Backend(Backend):
             try:
                 for b in (1, 2, 3):
                     xl.button(b, False)  # the server drops releases of buttons/keys that are not down
-                for kc in xl.modifier_keycodes():
+                for kc in {*self._down, *xl.modifier_keycodes()}:
                     xl.key(kc, False)
                 xl.sync()
                 return

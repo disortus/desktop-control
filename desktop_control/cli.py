@@ -8,7 +8,8 @@ from . import stop
 
 USAGE = """usage: desktop-control [--read-only]   run the MCP server (stdio); --read-only: it can only look
        desktop-control stop            stop the agent at once, until unlock
-       desktop-control unlock          let the agent work again"""
+       desktop-control unlock          let the agent work again
+       desktop-control report LOG      sum up a journal of actions"""
 
 
 def read_only(args: list[str], env) -> bool:
@@ -22,6 +23,9 @@ def command(args: list[str]) -> None:
         raise SystemExit(stop.stop_command())
     if args == ["unlock"]:
         raise SystemExit(stop.unlock_command())
+    if args[:1] == ["report"]:
+        from .journal import report
+        raise SystemExit(report(args[1:]))
     if args in (["-h"], ["--help"]):
         print(USAGE)
         raise SystemExit(0)

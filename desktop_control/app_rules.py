@@ -22,9 +22,9 @@ from .backends.base import Backend, BackendError
 HIDDEN = "[hidden]"
 ALLOW, DENY = "DESKTOP_ALLOW_APPS", "DESKTOP_DENY_APPS"
 READS = ("a11y_tree", "a11y_text", "a11y_field")
-ELEMENTS = (*READS, "a11y_act", "a11y_set_text", "a11y_focus", "focus")
+ELEMENTS = (*READS, "a11y_act", "a11y_set_text", "a11y_focus", "focus", "window_do")
 WRAPPED = ("windows", "window_ids", "window_title", "covering", "grab", "move", "click", "scroll", "button", "keys",
-           "type_text", "paste_html", "launch", *ELEMENTS)
+           "hold", "type_text", "paste_html", "launch", *ELEMENTS)
 # Combos that lead out of the allowed window (never complete: they can be reassigned, so the active window
 # is checked before and after every key as well).
 WAYS_OUT = {frozenset(c.split("+")) for c in ("alt+Tab", "alt+shift+Tab", "alt+F2", "alt+space", "alt+F3", "ctrl+Escape",
@@ -272,6 +272,11 @@ class AppRules:
                     raise BackendError(f"pressed {n} of {len(combos)} keys, then stopped: {e}") if n else e
                 raw["keys"]([c])
 
+        def hold(combo, *a, **kw):
+            self.check_keys([combo])
+            self.check_active()
+            return raw["hold"](combo, *a, **kw)
+
         def typing(name):
             def run(*a, **kw):
                 self.check_active()
@@ -287,7 +292,7 @@ class AppRules:
         def launch(app, *a, **kw):
             self.check_launch(app)
             return raw["launch"](app, *a, **kw)
-        for f in (windows, window_ids, window_title, covering, grab, button, keys, launch):
+        for f in (windows, window_ids, window_title, covering, grab, button, keys, hold, launch):
             setattr(be, f.__name__, f)
         for name in ("move", "click", "scroll"):
             setattr(be, name, pointer(name))

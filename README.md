@@ -36,9 +36,11 @@ are welcome.
 | `zoom` | Shows a region at full resolution |
 | `click`, `move_mouse`, `drag`, `scroll` | Mouse in screenshot coordinates. Points outside the latest screenshot are an error. Every action also names the windows it opened, closed or made active (not where only AT-SPI lists windows; on KDE not checked live) |
 | `type_text(text, enter, window)` | Types any text, including Cyrillic and emoji. `\n` is a line break without submitting (Shift+Enter in chats). In terminals, multi-line text is refused because a pasted newline would run it. `window=` brings that window forward first and types nothing if it can't. `html=` pastes a table or formatted text at the caret (Linux) |
-| `key(combo, repeat, window)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text` |
+| `key(combo, repeat, window, hold_ms)` | `ctrl+l`, `alt+Tab`, `Down Down Return`, `ctrl++`. Letters are case-insensitive. Unknown names are errors. `window=` works as in `type_text`. `hold_ms=` keeps one key or combo down for up to 5000 ms (Linux) and releases it also on an error, a cancellation or a moved mouse; your keyboard is not watched during the hold |
 | `ui_find`, `ui_click`, `ui_set_text`, `read_text` | Accessibility tree: press an element through its own action, set a field and read the value back, read a window's text page by page (`offset`). Elements carry a stable identity, so if the list changed (a row deleted or inserted) the action reports "stale" instead of hitting a neighbour. `ui_set_text(enter=True)` presses Enter only after the field itself confirmed keyboard focus. `ui_set_text(n, "", html="<table>...")` replaces a rich-text field's content, tables included (Linux), and reads it back. Browsers don't let a field be written through the tree: there it is focused, selected and typed into once the field itself confirmed the focus (Linux), and the reply says `typed via keyboard`. Rich editors without a role (`contenteditable`) are listed as `editor`, named by the text right before them: `editor "Lesson goals" (label from nearby text)` |
 | `list_windows`, `focus_window`, `launch` | Windows and apps. `focus_window` checks that the window really became active. `launch` starts apps with accessibility enabled; Chromium/Electron get page accessibility only if they weren't already running |
+| `window_action(window, action, x, y, width, height)` | `close`, `minimize`, `maximize`, `restore`, `move`, `resize`, and a look at whether it happened. `close` asks the program and never kills it; a window that asks about unsaved changes gives `still open` and the name of the new dialog. If the name fits several windows, it asks for an id. X11 live; sway live for `close` and, on floating windows, `move` and `resize` (the rest is an error there); KDE through kdotool, **not tried on a real KDE**; not on Hyprland, GNOME Wayland, Windows and macOS |
+| `clipboard(action, text)` | `write` puts text on the clipboard and reads it back to check. `read` returns its text, up to 20,000 characters, **only with `DESKTOP_ALLOW_CLIPBOARD_READ=1`**. Linux (X11 and sway live) |
 | `wait_for(text, role, window, timeout, region, gone)` | Waits up to 30 s until an element appears in the accessibility tree or, for text, in OCR, and returns it numbered for `ui_click`. `gone=True` waits until it disappears (two looks in a row without it; a failed read does not count) |
 | `batch` | Up to 50 actions in one call. Every step is type-checked before anything runs; `ui_click` and `ui_set_text` can name the element (`query`, `role`, `window`) instead of using a number, and exactly one must match; `wait_for` works as a step (60 s of waiting in all); the batch stops at the first error and can be cancelled from the client |
 | `doctor` | Checks what works on this machine. The first line is the version, the commit and the number of tools |
@@ -181,6 +183,8 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 | `DESKTOP_DENY_APPS` | empty | Apps closed to the agent, e.g. `keepassxc,bitwarden,1password,kwalletmanager` |
 | `DESKTOP_ALLOW_APPS` | empty | If set, only these apps are open to the agent, e.g. `zen,kate` |
+| `DESKTOP_ALLOW_CLIPBOARD_READ` | off | `1` lets the agent read the clipboard with `clipboard("read")` |
+| `DESKTOP_AUDIT_LOG` | off | Path of a journal of actions, see below |
 
 The screenshot caps exist because Claude's vision silently shrinks bigger images, and then every
 click lands in the wrong place. Portrait and stacked monitors hit this first. Opus 4.7 and newer
@@ -269,6 +273,23 @@ site (`ctrl+Enter` in a multi-line editor, access keys) or autosave gets around 
   needs OCR. Return in a single-line field reads the whole page if the button is not in view: 3.5 s with 3000 list rows.
 - Checked in Chrome and GTK 3 on X11. On Wayland, Windows and macOS it is tested with mocks only.
 
+### Journal of actions
+
+`DESKTOP_AUDIT_LOG=/path/log.jsonl` writes one JSON line per tool call and per batch step: time, session, number,
+tool, app, element role, `ok` or an error code, duration, changed area, `batch_id`. The file is readable by you
+only (`0600`) and is rotated at `DESKTOP_AUDIT_MAX_MB` (5): `log.jsonl.1` to `.3` are kept.
+
+- **Never written:** typed text, field values, clipboard contents, search queries, recognized text, raw error texts.
+  Instead of a text there is its length (`"text_len": 12`); keys that could spell a word are `?`.
+- `DESKTOP_AUDIT_TITLES=1` adds window titles and element names: they can be personal (a document, a chat).
+- `DESKTOP_AUDIT_SHOTS=1` keeps a picture before and after each action in `log.jsonl.shots/`, the last 200. **They show
+  everything that was on the screen**, including what was typed. Not taken where a capture is slow (portal, spectacle).
+- The app of a mouse click is the window under the pointer; where several overlap it is the active one, or empty.
+- A call that the client's arguments check or a cancellation stopped before it began leaves no record.
+- If the journal cannot be written, the action still happens and `doctor` says how many records were lost.
+
+`desktop-control report log.jsonl` sums it up: calls, failures and times per tool, error codes.
+
 ### The agent's cursor
 
 `DESKTOP_CURSOR=1` shows where the agent points and what it is doing (Linux: X11 with a compositor, Wayland with
@@ -308,7 +329,8 @@ Your normal pointer stays visible as well: a program cannot hide it on Wayland.
   get nothing or the markup itself: the reply warns about it.
 - **A password in the clipboard is not kept.** If a password manager marked the clipboard content as
   secret (`x-kde-passwordManagerHint`), `type_text` neither reads nor restores it: the clipboard is
-  cleared after the paste and the reply says so. Not every password manager sets that mark.
+  cleared after the paste and the reply says so. `clipboard("read")` refuses such content too. Not every password
+  manager sets that mark: with reading allowed, a password copied from one that doesn't can be read.
 - **The clipboard is restored as plain text** after typing on Linux. If it held formatted HTML,
   the formatting is lost and the text stays. Images are restored.
 - **GTK 4** doesn't support moving focus to an element through AT-SPI (GTK 4.14), so
