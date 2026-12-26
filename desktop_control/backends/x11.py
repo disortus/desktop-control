@@ -244,7 +244,96 @@ class _XSSInfo(ctypes.Structure):
                 ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
 
 
+class _SyncValue(ctypes.Structure):
+    _fields_ = [("hi", ctypes.c_int), ("lo", ctypes.c_uint)]
+
+
+class _SystemCounter(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("counter", ctypes.c_ulong), ("resolution", _SyncValue)]
+
+
+class InputClock:
+    """The time of the last real input, from the idle counter of each device (XSync).
+
+    A program that puts off the screen saver (Chrome soon after its start, a video player) sets the common idle
+    clock to zero, and with it the counters of ALL devices, untouched ones too. Input sets only those of the device
+    it came from. So the largest counter tells when all were last set together, and only a smaller one is input.
+    Input that came just before such a reset, with no look in between, cannot be told any more."""
+    SLACK = 30  # ms between the first and the last counter of one look
+
+    def __init__(self) -> None:
+        self.last: int | None = None  # server time of the last input known
+
+    def idle(self, now: int, devices: list[int]) -> int:
+        together = max(devices)
+        own = [d for d in devices if d < together - self.SLACK]
+        if own:
+            self.last = max(now - min(own), self.last if self.last is not None else now - together)
+        elif self.last is None:
+            self.last = now - together
+        return max(0, now - self.last)
+
+
+def _device_idle_reader():
+    """idle_ms() by InputClock; None where the X server has no counters of single devices."""
+    try:
+        x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
+        ext = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xext") or "libXext.so.6")
+        p_int = ctypes.POINTER(ctypes.c_int)
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        ext.XSyncInitialize.argtypes = [ctypes.c_void_p, p_int, p_int]
+        ext.XSyncListSystemCounters.argtypes = [ctypes.c_void_p, p_int]
+        ext.XSyncListSystemCounters.restype = ctypes.POINTER(_SystemCounter)
+        ext.XSyncFreeSystemCounterList.argtypes = [ctypes.POINTER(_SystemCounter)]
+        ext.XSyncFreeSystemCounterList.restype = None
+        ext.XSyncQueryCounter.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_SyncValue)]
+        dpy = x11.XOpenDisplay(None)
+        n, m = ctypes.c_int(), ctypes.c_int()
+        if not dpy or not ext.XSyncInitialize(dpy, ctypes.byref(n), ctypes.byref(m)):
+            return None
+
+        def look() -> tuple[int, list[int]] | None:
+            """(server time, idle ms of every device). Listed anew each time: devices come and go."""
+            found = ext.XSyncListSystemCounters(dpy, ctypes.byref(n))
+            if not found:
+                return None
+            try:
+                now, devices = None, []
+                for i in range(n.value):
+                    name, v = found[i].name or b"", _SyncValue()
+                    if name == b"SERVERTIME" or name.startswith(b"DEVICEIDLETIME"):
+                        if ext.XSyncQueryCounter(dpy, found[i].counter, ctypes.byref(v)):
+                            value = (v.hi << 32) + v.lo
+                            if name == b"SERVERTIME":
+                                now = value
+                            else:
+                                devices.append(value)
+                return None if now is None or len(devices) < 4 else (now, devices)
+            finally:
+                ext.XSyncFreeSystemCounterList(found)
+        clock = InputClock()
+
+        def idle_ms() -> int | None:
+            seen = look()
+            return None if seen is None else clock.idle(*seen)
+        return idle_ms if idle_ms() is not None else None
+    except (OSError, AttributeError):
+        return None
+
+
 def _idle_reader():
+    """How long nobody has used mouse or keyboard, in ms; by device if possible, else the common idle clock."""
+    common, single = _common_idle_reader(), _device_idle_reader()
+    if single is None:
+        return common
+
+    def idle_ms() -> int | None:
+        ms = single()
+        return ms if ms is not None or common is None else common()
+    return idle_ms
+
+
+def _common_idle_reader():
     try:
         x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
         xss = ctypes.cdll.LoadLibrary(ctypes.util.find_library("Xss") or "libXss.so.1")

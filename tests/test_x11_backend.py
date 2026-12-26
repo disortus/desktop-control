@@ -417,3 +417,12 @@ def test_type_text_keeps_clipboard_the_user_changed_meanwhile(monkeypatch):
     b.paste_settle = lambda cap: f.sel.__setitem__("clipboard", b"user copied this")
     b.type_text("hello")
     assert f.sel["clipboard"] == b"user copied this"
+
+
+def test_input_clock_tells_input_from_a_put_off_screen_saver():
+    c = x11.InputClock()
+    assert c.idle(10_000, [600] * 6) == 600  # nothing known yet: when all were set together
+    assert c.idle(11_000, [1600, 1600, 100, 100, 1600, 1600]) == 100  # the mouse and its master
+    assert c.idle(12_000, [300, 301, 300, 302, 300, 300]) == 1100  # all at once: nobody touched anything
+    assert c.idle(13_000, [1300, 1300, 1300, 1300, 50, 50]) == 50  # then a key
+    assert c.idle(14_000, [2300, 2300, 2300, 2300, 1050, 1050]) == 1050
