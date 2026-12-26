@@ -315,6 +315,24 @@ On KDE the server asks KWin to leave it out of captures instead, if a test pictu
 missing from your own screen recordings too. Checked on X11 (metacity) and sway, **not on KDE**.
 Your normal pointer stays visible as well: a program cannot hide it on Wayland.
 
+## Benchmark
+
+20 tasks in a file manager, a text editor, a browser, a terminal and small dialogs, five runs each, done by a real model
+and checked by scripts, not by the model ([`benchmarks/`](benchmarks/)).
+
+| Date | Where | Model and client | Done | Input into a wrong window | Said "done" but was not | Median run |
+|---|---|---|---|---|---|---|
+| 2026-12-26 | X11 (Xvfb, metacity), Nemo, Xed, Chrome | claude-sonnet-5-6, Claude Code 2.1.358 | 99 of 100 | 0 | 0 | 12 s, 4 calls |
+
+The one failure: the server took Chrome putting off the screen saver for the human's input and paused; fixed after this run. All runs are in
+`benchmarks/results-2026-12-26.jsonl`. The tasks are short and the screens are clean, so expect less on a busy desktop.
+**Not run on KDE, Wayland, Windows or macOS.**
+
+```bash
+python benchmarks/run.py --out results.jsonl            # hidden displays; uses your Claude login, 100 runs
+python benchmarks/run.py --report results.jsonl
+```
+
 ## Limitations
 
 - **Chromium and Electron that are already running** don't expose their pages to the
