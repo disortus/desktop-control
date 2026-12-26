@@ -6,9 +6,14 @@ import sys
 
 from . import stop
 
-USAGE = """usage: desktop-control           run the MCP server (stdio)
-       desktop-control stop      stop the agent at once, until unlock
-       desktop-control unlock    let the agent work again"""
+USAGE = """usage: desktop-control [--read-only]   run the MCP server (stdio); --read-only: it can only look
+       desktop-control stop            stop the agent at once, until unlock
+       desktop-control unlock          let the agent work again"""
+
+
+def read_only(args: list[str], env) -> bool:
+    """Whether the server may only look. A value that means neither yes nor no counts as yes."""
+    return "--read-only" in args or env.get("DESKTOP_READ_ONLY", "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
 def command(args: list[str]) -> None:
@@ -20,7 +25,7 @@ def command(args: list[str]) -> None:
     if args in (["-h"], ["--help"]):
         print(USAGE)
         raise SystemExit(0)
-    if args:
+    if args and args != ["--read-only"]:
         print(f"unknown arguments: {' '.join(args)}\n{USAGE}", file=sys.stderr)
         raise SystemExit(2)
 

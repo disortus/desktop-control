@@ -146,3 +146,30 @@ def test_the_real_server_and_the_real_commands(tmp_path):
             bad, text = await call("click", x=5, y=5)
             assert not bad and "clicked" in text, text
     asyncio.run(run())
+
+
+def test_read_only_server(tmp_path):
+    """The human moves the mouse all the time; a read-only server keeps looking and moves nothing itself."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    env = {**os.environ, "XDG_RUNTIME_DIR": str(tmp_path), "XDG_STATE_HOME": str(tmp_path / "state"), "DESKTOP_DOCTOR_PROBE": "1"}
+
+    def where():
+        return subprocess.run(["xdotool", "getmouselocation"], capture_output=True, text=True, check=True).stdout
+
+    async def run():
+        params = StdioServerParameters(command=sys.executable, args=["-m", "desktop_control.cli", "--read-only"], env=env)
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            tools = {t.name for t in (await s.list_tools()).tools}
+            assert len(tools) == 10 and not tools & {"click", "batch", "launch", "resume"}
+            for i in range(3):
+                subprocess.run(["xdotool", "mousemove", str(500 + 50 * i), "400"], check=True)
+                assert not (await s.call_tool("wait", {"seconds": 1})).isError
+            was = where()
+            for tool, args in (("screenshot", {}), ("doctor", {}), ("list_windows", {}), ("cursor_position", {})):
+                res = await s.call_tool(tool, args)
+                assert not res.isError, res
+            assert (await s.call_tool("click", {"x": 1, "y": 1})).isError
+            assert where() == was
+    asyncio.run(run())

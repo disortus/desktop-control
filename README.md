@@ -91,6 +91,9 @@ Protected:
 - **The human's stop.** `desktop-control stop` ends whatever the agent is doing and refuses every tool
   except `doctor` until `desktop-control unlock`. No tool can lift it, `resume` included. See
   [Stopping the agent](#stopping-the-agent).
+- **Read-only mode.** With `DESKTOP_READ_ONLY=1` or `desktop-control --read-only` the tools that act are not there at
+  all (`batch`, `launch` and `resume` included): the agent can only look. It never pauses, since there is nothing to
+  take over, and `doctor` does not move the mouse even with `DESKTOP_DOCTOR_PROBE=1`.
 - Tools carry MCP annotations: screenshots are read-only, clicks are destructive.
 
 Not protected:
@@ -159,6 +162,7 @@ claude mcp add desktop -s user -- desktop-control
 | `DESKTOP_SYSTEM_PYTHON` | `/usr/bin/python3` | Python that has `pyatspi` (the distro one) |
 | `DESKTOP_DOCTOR_PROBE` | off | `1`: `doctor` moves the pointer 10 px and back to check the mouse really works |
 | `DESKTOP_DOTOOL_DELAY` | 0.5 | Wayland: wait after starting dotool before the first command (without dotoold) |
+| `DESKTOP_READ_ONLY` | off | `1`: only the tools that look. Off: empty, `0`, `false`, `no`, `off`; anything else counts as on |
 | `DESKTOP_BACKEND` | auto | Force a backend: `x11`, `wayland`, `windows`, `macos` |
 
 The screenshot caps exist because Claude's vision silently shrinks bigger images, and then every

@@ -43,7 +43,7 @@ from .a11y import sanitize
 from .agent_cursor import AgentCursor
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
-from .cli import command
+from .cli import command, read_only
 
 SHOT_WIDTH = int(os.environ.get("DESKTOP_SHOT_WIDTH", "1366"))
 # Claude's vision downsizes images whose long side exceeds ~1568 px, which would silently break
@@ -71,9 +71,15 @@ NO_GUARD_NOTE = " (note: on this system the pause on human takeover does not wor
 READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
 
+READ_ONLY = read_only(sys.argv[1:], os.environ)  # the ACT tools do not exist, nothing presses or moves anything
+
 mcp = FastMCP(
     "desktop",
     instructions=(
+        "This server is read-only: it can look at the user's desktop (Linux X11/Wayland, Windows or macOS), and has no "
+        "tool that clicks, types, starts or switches anything. Every x/y is in pixels of the latest screenshot. "
+        "`find_text` reads the screen with OCR, `ui_find` and `read_text` use the accessibility tree, `zoom` reads small text."
+    ) if READ_ONLY else (
         "Control the user's desktop (Linux X11/Wayland, Windows or macOS). Look first: `screenshot` "
         "(marks=True numbers clickable elements, from the accessibility tree or OCR, so you can "
         "`ui_click` them). Every x/y is in pixels of the latest screenshot. Prefer accessibility "
@@ -121,7 +127,7 @@ def check_cancel() -> None:
 
 def release_input() -> None:
     """Let go of every mouse button and modifier, if a backend is up (never raises)."""
-    if _backend is None:
+    if _backend is None or READ_ONLY:  # read-only: nothing of ours is held, and a key the human holds is theirs
         return
     try:
         _backend.release_all()
@@ -197,7 +203,8 @@ def tool(annotations: ToolAnnotations):
             with CURSOR.tool(lambda: _state["paused"] or STOP.blocked()):
                 return unless_stopped(fn, args, kwargs)
 
-        mcp.tool(annotations=annotations)(mcp_wrapper(call))
+        if annotations.readOnlyHint or not READ_ONLY:
+            mcp.tool(annotations=annotations)(mcp_wrapper(call))
         return call
     return deco
 
@@ -460,6 +467,8 @@ def guard(waiting: bool = False) -> None:
     nothing to refuse while the human is still at it.
     """
     HUMAN_STOP.check()
+    if READ_ONLY:  # there is no resume: a pause would last forever, and looking disturbs nobody
+        return
     if _state["paused"]:
         raise BackendError("Paused: the human took over. Ask them, then call resume.")
     if HUMAN_STOP.was_lifted():
@@ -2192,10 +2201,12 @@ def doctor() -> str:
     be, stopped = None, STOP.blocked()
     if stopped:
         rows.append(("stop", False, stopped))
+    if READ_ONLY:
+        rows.append(("read only", True, "no tool can act, DESKTOP_DOCTOR_PROBE is ignored"))
     try:
         be = backend()
         rows.append(("platform", True, be.name))
-        be.probe_allowed = not stopped
+        be.probe_allowed = not (stopped or READ_ONLY)
         rows += be.doctor()
     except Exception as e:
         rows.append(("backend", False, str(e)))
