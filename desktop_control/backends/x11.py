@@ -699,6 +699,25 @@ class X11Backend(Backend):
                 over.append(sanitize(xl.prop_text(w, "_NET_WM_NAME") or ""))
         return over
 
+    def on_screen(self, rows):
+        """Order from _NET_CLIENT_LIST_STACKING; boxes with the window manager's frame, without a CSD shadow."""
+        xl = self._x()
+        if not xl:
+            return super().on_screen(rows)
+        stack = xl.prop_ints(xl.root, "_NET_CLIENT_LIST_STACKING") or []
+        current = (xl.prop_ints(xl.root, "_NET_CURRENT_DESKTOP") or [None])[0]
+        boxes, known = {}, True
+        for r in rows:
+            w = int(r["id"], 16)
+            desk = (xl.prop_ints(w, "_NET_WM_DESKTOP") or [None])[0]
+            if r["hidden"] or (None not in (desk, current) and desk not in (current, 0xFFFFFFFF)):
+                continue
+            known = known and w in stack
+            fl, fr, ft, fb = (*(xl.prop_ints(w, "_NET_FRAME_EXTENTS") or ()), 0, 0, 0, 0)[:4]
+            sl, sr, st, sb = (*(xl.prop_ints(w, "_GTK_FRAME_EXTENTS") or ()), 0, 0, 0, 0)[:4]
+            boxes[w] = r["id"], (r["x"] - fl + sl, r["y"] - ft + st, r["x"] + r["w"] + fr - sr, r["y"] + r["h"] + fb - sb)
+        return [boxes[w] for w in sorted(boxes, key=stack.index if known else None)], known
+
     def _windows_subprocess(self) -> list[dict]:
         try:
             active = int(run("xdotool", "getactivewindow", check=False).strip() or 0)

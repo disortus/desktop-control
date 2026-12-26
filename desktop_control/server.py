@@ -41,6 +41,7 @@ from . import settle as S
 from . import stop as STOP
 from .a11y import sanitize
 from .agent_cursor import AgentCursor
+from .app_rules import AppRules
 from .apps import is_chromium_like
 from .backends import Backend, BackendError, detect
 from .cli import command, read_only
@@ -93,6 +94,7 @@ mcp = FastMCP(
 
 HUMAN_STOP = STOP.Watch()  # `desktop-control stop`: no tool can lift it
 CURSOR = AgentCursor()  # the visible agent cursor: off unless DESKTOP_CURSOR=1
+RULES = AppRules()  # DESKTOP_ALLOW_APPS / DESKTOP_DENY_APPS: sits on the backend, does nothing without them
 _backend: Backend | None = None
 # t_act: when the human's input stops counting as ours (our last synthetic input, or the start of
 # the current task); t_call: the last call of any tool (the task goes on while calls keep coming).
@@ -217,6 +219,7 @@ def backend() -> Backend:
         _backend.check_stop = HUMAN_STOP.check
         CURSOR.defer = _worker.submit
         CURSOR.attach(_backend)
+        RULES.attach(_backend)
     return _backend
 
 
@@ -228,6 +231,7 @@ def set_backend(b: Backend | None) -> None:
         b.paste_settle = paste_settle
         b.check_stop = HUMAN_STOP.check
         CURSOR.attach(b)
+        RULES.attach(b)
     _state.clear()
     _state.update(copy.deepcopy(_FRESH))
     HUMAN_STOP.seen = None
@@ -758,6 +762,10 @@ def after(look: bool, msg: str, marks: bool = False, judge: bool = True):
         _state["last_pos"] = backend().cursor()
     except Exception:
         _state["last_pos"] = None
+    if _state["kind"] == "key" and (foreign := RULES.foreign_active()):
+        if _state["batch"]:
+            raise BackendError(f"{msg}; {foreign}")
+        msg += f"; {foreign}"
     if not look:
         return msg
     if marks:
@@ -1005,6 +1013,7 @@ def window_on_screen(window: str) -> tuple[dict, str]:
     """The window to show in screenshot(window=...) and what is uncertain about it. Only looks: the
     window is not brought forward. Raises when there is nothing of it to see."""
     w = find_window("" if window.casefold() == "active" else window)
+    RULES.check_window(w)
     if w["hidden"]:
         raise BackendError(f'window "{w["title"]}" is minimized or on another desktop: focus_window brings it back')
     notes = "" if w["hidden"] is False else "; it is not known whether it is minimized: check that the picture shows it"
@@ -1175,6 +1184,7 @@ def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
     fly_to(*a)
     before("drag")
     be = backend()
+    RULES.check_path(a, b)
     be.move(*a)
     be.button("left", True)
     try:
@@ -1507,6 +1517,7 @@ def input_target(window: str) -> None:
     if not window:
         return
     w = find_window(window)
+    RULES.check_window(w)
     if not ensure_active(w):
         raise BackendError(f'could not confirm that window "{w["title"]}" is active: nothing typed')
 
@@ -2027,6 +2038,13 @@ def wait_look(text: str = "", role: str = "", window: str = "", timeout: float =
     if None not in (x0, y0, x1, y1):
         (ax, ay), (bx, by) = real(x0, y0), real(x1, y1)
         region = (min(ax, bx), min(ay, by), max(1, abs(bx - ax)), max(1, abs(by - ay)))
+    if RULES.on:
+        try:
+            target = find_window(window)
+        except BackendError:
+            target = None  # it may still open
+        if target:
+            RULES.check_window(target)
     if gone:
         return wait_gone(text, role, window, timeout, region)
     t0, napped, tree_error = _wait_clock(), 0.0, ""
@@ -2246,7 +2264,7 @@ def doctor() -> str:
     takeover_reported = be is not None and getattr(be, "doctor_covers_takeover", False)
     if be is not None and guard_blind() and not takeover_reported:
         rows.append(("pause on takeover", False, "the backend sees neither idle time nor the real cursor"))
-    rows += ocr_rows() + CURSOR.doctor()
+    rows += ocr_rows() + CURSOR.doctor() + (RULES.doctor() if be is not None else [])
     return "\n".join([about()] + [f"{doctor_mark(ok)} {name}: {detail}" for name, ok, detail in rows])
 
 

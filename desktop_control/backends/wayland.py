@@ -294,7 +294,7 @@ def parse_sway_tree(tree: dict) -> list[dict]:
     """Walk a `swaymsg -t get_tree` dump into window dicts."""
     res, desks = [], {}
 
-    def walk(node, ws_num, ws_name):
+    def walk(node, ws_num, ws_name, parent=None):
         if node.get("type") == "workspace":
             ws_name = node.get("name", "")
             ws_num = node.get("num", desks.setdefault(ws_name, len(desks)))
@@ -311,9 +311,13 @@ def parse_sway_tree(tree: dict) -> list[dict]:
             wr = node.get("window_rect")
             if wr:  # the client surface inside the container (past border and title bar)
                 win["cx"], win["cy"] = win["x"] + wr.get("x", 0), win["y"] + wr.get("y", 0)
+            bar = (node.get("deco_rect") or {}).get("height", 0)
+            tabs = parent["nodes"] if parent and parent.get("layout") in ("tabbed", "stacked") and node in parent["nodes"] else [node]
+            if bar and ws_name != "__i3_scratch" and any(t.get("visible") for t in tabs):
+                win["bar"] = bar * (len(tabs) if parent and parent.get("layout") == "stacked" else 1)  # title bars above rect
             res.append(win)
         for child in node.get("nodes", []) + node.get("floating_nodes", []):
-            walk(child, ws_num, ws_name)
+            walk(child, ws_num, ws_name, node)
 
     walk(tree, 0, "")
     return res
@@ -393,6 +397,50 @@ bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop
 GLib.timeout_add_seconds(60, loop.quit)
 loop.run()
 print(json.dumps(res))
+'''
+
+# KWin has no command for its window order, only a script inside KWin can read it. A KWin without
+# workspace.stackingOrder reports null: the order is then unknown.
+KWIN_STACK_JS = r'''
+(function () {
+    var s = workspace.stackingOrder, out = null;
+    if (s) {
+        out = [];
+        for (var i = 0; i < s.length; i++) {
+            var w = s[i], here = !w.desktops || !w.desktops.length || !workspace.currentDesktop;
+            for (var j = 0; !here && j < w.desktops.length; j++)
+                here = w.desktops[j].id === workspace.currentDesktop.id;
+            out.push([String(w.internalId), !w.minimized && here]);
+        }
+    }
+    callDBus("@BUS@", "/Stack", "org.desktopcontrol.Stack", "Report", JSON.stringify(out));
+})();
+'''
+KWIN_STACK = r'''
+import os, sys, tempfile
+from gi.repository import Gio, GLib
+bus, loop, got = Gio.bus_get_sync(Gio.BusType.SESSION), GLib.MainLoop(), ["null"]
+node = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.desktopcontrol.Stack"><method name="Report">'
+                                    '<arg type="s" direction="in"/></method></interface></node>')
+def on_call(conn, sender, path, iface, method, args, inv):
+    got[0] = args.unpack()[0]
+    inv.return_value(None)
+    loop.quit()
+bus.register_object("/Stack", node.interfaces[0], on_call, None, None)
+def call(path, iface, method, args=None):
+    return bus.call_sync("org.kde.KWin", path, iface, method, args, None, 0, 1000, None)
+name, scripting = "desktop-control-stack-%d" % os.getpid(), "org.kde.kwin.Scripting"
+with tempfile.NamedTemporaryFile("w", suffix=".js", dir=os.environ.get("XDG_RUNTIME_DIR")) as f:
+    f.write(sys.argv[1].replace("@BUS@", bus.get_unique_name()))
+    f.flush()
+    num = call("/Scripting", scripting, "loadScript", GLib.Variant("(ss)", (f.name, name))).unpack()[0]
+    try:
+        bus.call("org.kde.KWin", "/Scripting/Script%d" % num, "org.kde.kwin.Script", "run", None, None, 0, 1000, None, None)
+        GLib.timeout_add(1000, loop.quit)
+        loop.run()
+    finally:
+        call("/Scripting", scripting, "unloadScript", GLib.Variant("(s)", (name,)))
+print(got[0])
 '''
 
 ATSPI_FRAMES = r'''
@@ -1190,6 +1238,35 @@ class WaylandBackend(Backend):
         rows = [w for w in json.loads(raw or "[]") if w.get("window_type", 0) in (0, "0", "NORMAL", None)]
         return {"active": next((str(w["id"]) for w in rows if w.get("focus")), ""),
                 "ids": {str(w["id"]): w.get("title") for w in rows}} if rows else None
+
+    def on_screen(self, rows):
+        """KDE: order and virtual desktops from a KWin script (not tried on a real KDE). sway: title bars, the tab
+        of a window behind another tab too; the order is not asked for."""
+        if self.compositor == "sway":
+            out = []
+            for r in rows:
+                (_, (x0, y0, x1, y1)), = super().on_screen([{**r, "hidden": False}])[0]
+                bar = r.get("bar", 0)
+                if bar or not r["hidden"]:
+                    out.append((r["id"], (x0, y0 - bar, x1, y0 if r["hidden"] else y1)))
+            return out, False
+        boxes, _ = super().on_screen(rows)
+        if self.compositor != "kde" or not self._kwin_stack_ok:
+            return boxes, False
+        try:
+            stack = self._syspy(KWIN_STACK, KWIN_STACK_JS, timeout=5)
+        except BackendError:
+            stack = None
+        if not stack:
+            self._kwin_stack_ok = False  # don't pay for a failing question on every picture
+            return boxes, False
+        shown = {i: on for i, on in stack}
+        boxes = [b for b in boxes if shown.get(b[0], True)]
+        known = all(i in shown for i, _ in boxes)
+        order = {i: n for n, i in enumerate(shown)}
+        return sorted(boxes, key=lambda b: order.get(b[0], 0)), known
+
+    _kwin_stack_ok = True  # until KWin fails to tell its window order
 
     def window_title(self, wid: str) -> str | None:
         if self.compositor != "kde":
