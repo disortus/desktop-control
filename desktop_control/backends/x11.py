@@ -26,7 +26,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .. import desktop_entry
+from .. import clipboard, desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
@@ -503,6 +503,38 @@ class X11Backend(Backend):
                 except subprocess.TimeoutExpired:
                     return None
         return None
+
+    def clip_read(self) -> str | None:
+        def types() -> list[str]:
+            try:
+                return run("xclip", "-selection", "clipboard", "-o", "-t", "TARGETS", timeout=2).split()
+            except BackendError as e:
+                if "not available" in str(e):  # xclip's words for a clipboard nobody owns
+                    return []
+                raise
+        return clipboard.read(types, self._clip_bytes)
+
+    @staticmethod
+    def _clip_bytes(target: str) -> bytes:
+        try:
+            p = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", target], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            raise BackendError("the program that owns the clipboard did not give its text")
+        if p.returncode:
+            raise BackendError("the clipboard changed while it was read: try again")
+        return p.stdout
+
+    def clip_write(self, text: str) -> None:
+        data = text.encode("utf-8", "replace")
+        try:
+            self._clip_set(data)
+        except FileNotFoundError:
+            raise BackendError("xclip is not installed, run doctor")
+        except subprocess.SubprocessError:
+            raise BackendError("xclip did not take the text: nothing was copied")
+        if self._clip_bytes("UTF8_STRING") != data:
+            raise BackendError("copying is NOT confirmed: the clipboard holds something else now")
 
     def type_text(self, text: str) -> None:
         if not text:

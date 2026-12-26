@@ -65,7 +65,7 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
-from .. import desktop_entry
+from .. import clipboard, desktop_entry
 from ..a11y import sanitize
 from ..apps import is_chromium_like
 from ..atspi_client import call as atspi_call
@@ -1093,6 +1093,30 @@ class WaylandBackend(Backend):
 
     def is_terminal(self, window: dict) -> bool:
         return self._paste_combo_for(str(window.get("app", "")).casefold()) is not None
+
+    def clip_read(self) -> str | None:
+        def types() -> list[str]:
+            try:
+                return self._run("wl-paste", "--list-types", timeout=2).decode().split("\n")
+            except BackendError as e:
+                if any(t in str(e) for t in ("Nothing is copied", "No selection")):
+                    return []
+                raise
+        return clipboard.read(lambda: [t for t in types() if t], self._clip_bytes)
+
+    def _clip_bytes(self, mime: str) -> bytes:
+        return self._run("wl-paste", "--no-newline", "--type", mime, timeout=3)
+
+    def clip_write(self, text: str) -> None:
+        data = text.encode("utf-8", "replace")
+        if data:
+            self._clip_set(data, [])
+            ok = self._clip_bytes("text/plain;charset=utf-8") == data
+        else:
+            self._run("wl-copy", "--clear", timeout=3)
+            ok = not self.clip_read()
+        if not ok:
+            raise BackendError("copying is NOT confirmed: the clipboard holds something else now")
 
     def _clip_restore(self, data: bytes, saved: tuple[str, bytes] | None, sel: list[str], mime: str = "", ours=None) -> None:
         """Put the saved clipboard back if it still holds our text (else someone copied since): ours()

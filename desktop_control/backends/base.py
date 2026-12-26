@@ -100,6 +100,14 @@ class Backend(ABC):
         pasted. Returns a warning for the reply ("" if none)."""
         raise BackendError(f"{self.name}: pasting HTML is not supported, nothing was pasted")
 
+    def clip_read(self) -> str | None:
+        """The clipboard's text, None if it is empty. Raises for a secret (SECRET_HINT) and for other content."""
+        raise BackendError(f"{self.name}: the clipboard tool is not supported")
+
+    def clip_write(self, text: str) -> None:
+        """Put text on the clipboard ("" clears it) and read it back; raises if it is not there."""
+        raise BackendError(f"{self.name}: the clipboard tool is not supported")
+
     def is_terminal(self, window: dict) -> bool:
         """Whether this window belongs to a terminal emulator."""
         return False
