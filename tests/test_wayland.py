@@ -34,12 +34,18 @@ def no_real_processes(monkeypatch):
     def no_compositor():
         raise wl.PointerError("no compositor in unit tests")
     monkeypatch.setattr(wl, "VirtualPointer", no_compositor)
+    monkeypatch.setattr(wl.wl_capture, "supported", lambda *a, **k: False)
+    monkeypatch.setattr(wl.wl_cosmic, "supported", lambda *a, **k: False)
+    monkeypatch.setattr(wl, "data_control_supported", lambda *a, **k: False)
+    monkeypatch.setattr(wl, "WaylandIdle", lambda *a, **k: (_ for _ in ()).throw(wl.IdleUnsupported("no compositor")))
+    monkeypatch.setattr(wl.os, "access", lambda path, mode: False if path == "/dev/uinput" else True)
 
 
 def make(monkeypatch, compositor: str) -> wl.WaylandBackend:
     env = {"hyprland": {"HYPRLAND_INSTANCE_SIGNATURE": "abc"}, "sway": {"SWAYSOCK": "/run/sway.sock"},
            "kde": {"KDE_FULL_SESSION": "true", "XDG_CURRENT_DESKTOP": "KDE"},
-           "gnome": {"XDG_CURRENT_DESKTOP": "ubuntu:GNOME"}, "river": {"XDG_CURRENT_DESKTOP": "river"}}[compositor]
+           "gnome": {"XDG_CURRENT_DESKTOP": "ubuntu:GNOME"}, "river": {"XDG_CURRENT_DESKTOP": "river"},
+           "cosmic": {"XDG_CURRENT_DESKTOP": "COSMIC"}}[compositor]
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     b = wl.WaylandBackend()

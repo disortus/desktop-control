@@ -50,6 +50,7 @@ Known limits:
 from __future__ import annotations
 
 import ast
+import collections
 import io
 import json
 import os
@@ -65,21 +66,35 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
-from .. import clipboard, desktop_entry
+from .. import clipboard, desktop_entry, wl_capture, wl_cosmic
 from ..a11y import sanitize
-from ..apps import is_chromium_like
+from ..apps import (
+    chromium_running,
+    is_chromium_like,
+    paste_combo_for,
+)
+from ..apps import list_procs as _procs
 from ..atspi_client import call as atspi_call
 from ..clip_owner import ClipOwnerError
 from ..keys import CHAR_PUNCT, MODIFIERS, NAMED, PUNCT_CHAR, PUNCT_NAMES
-from ..wl_clip_owner import UNSUPPORTED, WlClipOwner
+from ..uinput import UInputDevice, UInputError
+from ..wl_clip_owner import (
+    UNSUPPORTED,
+    WlClipOwner,
+    data_control_clear,
+    data_control_list_types,
+    data_control_read,
+    data_control_supported,
+)
+from ..wl_idle import IdleUnsupported, WaylandIdle
 from ..wl_pointer import MANAGER, PointerError, Unsupported, VirtualPointer
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line, text_plan
 
 SYS_PY = os.environ.get("DESKTOP_SYSTEM_PYTHON", "/usr/bin/python3")  # needs pyatspi + gi
 WLROOTS = {"sway", "hyprland", "river", "labwc", "wayfire", "niri", "dwl", "hikari", "cage"}
-TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
-             "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
-LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")
+RESTART_NOTE = (". The browser was already running: the new window opened in the old process, and the web page"
+                " accessibility flag was not applied. To see pages through the accessibility tree,"
+                " restart the browser fully: close all its windows and launch it again.")
 INSTALL = {  # package names: apt / dnf / pacman
     "grim": "apt install grim | dnf install grim | pacman -S grim",
     "ydotool": "apt install ydotool | dnf install ydotool | pacman -S ydotool",
@@ -530,6 +545,8 @@ class WaylandBackend(Backend):
             self.compositor = "kde"
         elif "gnome" in desk or "unity" in desk:
             self.compositor = "gnome"
+        elif any("cosmic" in p for p in desk.split(":")):
+            self.compositor = "cosmic"
         else:
             self.compositor = next((w for w in WLROOTS if w in desk), desk.split(":")[0] or "unknown")
         self.wlroots = self.compositor in WLROOTS
@@ -540,7 +557,7 @@ class WaylandBackend(Backend):
         # True only where cursor() asks the compositor; elsewhere it echoes our own last move, so the
         # server's "pointer moved away" takeover check must not trust it. KDE: probed lazily.
         self._cursor_real: bool | None = True if self.compositor == "hyprland" else (
-            None if self.compositor == "kde" else False)
+            None if self.compositor in ("kde", "cosmic") else False)
         self._ydo_legacy: bool | None = None
         self._dotool_proc: subprocess.Popen | None = None
         self._pointer: VirtualPointer | None = None
@@ -548,7 +565,17 @@ class WaylandBackend(Backend):
         self._wtype_holder: subprocess.Popen | None = None  # background wtype holding modifiers
         self._kwin_dbus: bool | None = None  # does org.kde.KWin.getWindowInfo answer?
         self._gnome_ext_ok: bool | None = None
-        self._dotool_err: list[str] = []
+        self._dotool_err: collections.deque[str] = collections.deque(maxlen=50)
+        self._dotool_lock = threading.Lock()
+        self._capture_ok: bool | None = None
+        self._cosmic_win_ok: bool | None = None
+        self._cosmic_tracker: wl_cosmic.CosmicTracker | None = None
+        self._idle: WaylandIdle | None = None
+        self._idle_ok: bool | None = None
+        self._uinput: UInputDevice | None = None
+        self._data_ctrl_ok: bool | None = None
+        self._grim_ver: tuple[int, ...] | None = None
+        self._wl_clip_ver: tuple[int, ...] | None = None
 
     # ---------------- process helpers ----------------
     @staticmethod
@@ -599,9 +626,100 @@ class WaylandBackend(Backend):
         self._mon_cache = (time.monotonic(), res)
         return res
 
+    def _has_ext_capture(self) -> bool:
+        if self._capture_ok is None:
+            self._capture_ok = wl_capture.supported()
+        return self._capture_ok
+
+    def _has_cosmic_windows(self) -> bool:
+        if self.compositor != "cosmic":
+            return False
+        if self._cosmic_win_ok is None:
+            self._cosmic_win_ok = wl_cosmic.supported()
+        return self._cosmic_win_ok
+
+    def _has_data_control(self) -> bool:
+        if self.compositor != "cosmic":
+            return False
+        if self._data_ctrl_ok is None:
+            self._data_ctrl_ok = data_control_supported()
+        return self._data_ctrl_ok
+
+    def _tool_version(self, tool: str, *args: str) -> tuple[int, ...] | None:
+        if not self._has(tool):
+            return None
+        try:
+            out = self._run(tool, *args, timeout=3, check=False).decode(errors="replace")
+        except BackendError:
+            return None
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out)
+        if not m:
+            return None
+        return tuple(int(g) for g in m.groups() if g is not None)
+
+    def _grim_supports_ext_capture(self) -> bool:
+        if self._grim_ver is None:
+            self._grim_ver = self._tool_version("grim", "--version") or ()
+        return self._grim_ver >= (1, 5, 0)
+
+    def _cosmic_tracker_obj(self) -> wl_cosmic.CosmicTracker:
+        if self._cosmic_tracker is None:
+            self._cosmic_tracker = wl_cosmic.CosmicTracker()
+        return self._cosmic_tracker
+
+    def _use_uinput(self) -> bool:
+        if self.compositor != "cosmic":
+            return False
+        pref = os.environ.get("DESKTOP_COSMIC_KEYS", "auto").strip().lower()
+        if pref in ("wtype", "dotool", "ydotool"):
+            return False
+        return os.access("/dev/uinput", os.W_OK) and (pref == "uinput" or not self._has("dotool"))
+
+    def _uinput_dev(self) -> UInputDevice:
+        if self._uinput is None:
+            self._uinput = UInputDevice()
+        return self._uinput
+
+    def _ensure_idle(self) -> WaylandIdle | None:
+        if self.compositor != "cosmic":
+            return None
+        if self._idle_ok is None:
+            try:
+                self._idle = WaylandIdle()
+                self._idle_ok = True
+            except (IdleUnsupported, OSError, Exception):
+                self._idle = None
+                self._idle_ok = False
+        if self._idle is not None and self._idle.closed:
+            self._idle = None
+            self._idle_ok = False
+        return self._idle
+
     def _probe_monitors(self) -> list[dict]:
-        """Monitors from compositor IPC / wlr-randr; [] when none answers (never takes a screenshot)."""
+        """Monitors from compositor IPC / Wayland protocol / randr; [] when none answers (never takes a screenshot)."""
         mons: list[dict] = []
+        if self.compositor == "cosmic" and self._has_ext_capture():
+            try:
+                outs = wl_capture.outputs()
+                if outs:
+                    return [{k: o[k] for k in ("left", "top", "width", "height")} for o in outs]
+            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported):
+                pass
+        if self.compositor == "cosmic" and self._has("cosmic-randr"):
+            try:
+                mons = wl_cosmic.parse_cosmic_randr_kdl(
+                    self._run("cosmic-randr", "list", "--kdl", timeout=5).decode(errors="replace")
+                )
+                if mons:
+                    return mons
+            except (BackendError, KeyError, TypeError, ValueError):
+                mons = []
+            try:
+                mons = wl_cosmic.parse_cosmic_randr(self._run("cosmic-randr", "list", timeout=5).decode(errors="replace"))
+                if mons:
+                    return mons
+            except (BackendError, KeyError, TypeError, ValueError):
+                mons = []
         probes = []
         if self.compositor == "hyprland":
             probes.append((("hyprctl", "monitors", "-j"), parse_hypr_monitors))
@@ -619,10 +737,26 @@ class WaylandBackend(Backend):
                 mons = []
             if mons:
                 break
+        if not mons and self.compositor != "cosmic" and self._has_ext_capture():
+            try:
+                outs = wl_capture.outputs()
+                if outs:
+                    mons = [{k: o[k] for k in ("left", "top", "width", "height")} for o in outs]
+            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported):
+                pass
         return mons
 
     def _shot_methods(self) -> list[str]:
         order = []
+        if self.compositor == "cosmic":
+            if self._has_ext_capture():
+                order.append("ext-copy-capture")
+            if self._has("grim") and self._grim_supports_ext_capture():
+                order.append("grim")
+            if self._has("cosmic-screenshot"):
+                order.append("cosmic-screenshot")
+            order.append("portal")
+            return order
         if self._has("grim") and self.compositor not in ("gnome", "kde"):
             order.append("grim")
         if self._has("spectacle") and self.compositor == "kde":
@@ -637,6 +771,21 @@ class WaylandBackend(Backend):
         return order
 
     def _shot_once(self, method: str) -> Image.Image:
+        if method == "ext-copy-capture":
+            try:
+                return wl_capture.capture_screen()
+            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported) as e:
+                raise BackendError(f"ext-image-copy-capture-v1: {e}")
+        if method == "cosmic-screenshot":
+            with tempfile.TemporaryDirectory(prefix="dc-cosmic-shot-") as tmpdir:
+                self._run("cosmic-screenshot", "--interactive=false", "--modal=false", "--notify=false",
+                          "-s", tmpdir, timeout=15)
+                shots = sorted(Path(tmpdir).glob("*.png"))
+                if not shots:
+                    raise BackendError("cosmic-screenshot produced no PNG file")
+                img = Image.open(shots[-1])
+                img.load()
+                return img
         if method == "grim":
             return Image.open(io.BytesIO(self._run("grim", "-t", "png", "-", timeout=10)))
         if method == "portal":
@@ -669,8 +818,8 @@ class WaylandBackend(Backend):
         finally:
             Path(tmp).unlink(missing_ok=True)
 
-    def _full_shot(self) -> Image.Image:
-        methods = [self._shot_method] if self._shot_method else self._shot_methods()
+    def _full_shot(self, skip: set[str] | None = None) -> Image.Image:
+        methods = [self._shot_method] if self._shot_method else [m for m in self._shot_methods() if not skip or m not in skip]
         errors = []
         for m in methods:
             try:
@@ -683,6 +832,19 @@ class WaylandBackend(Backend):
         raise BackendError("screenshot failed: " + "; ".join(errors) + ". Run doctor")
 
     def grab(self, left: int, top: int, width: int, height: int) -> Image.Image:
+        if self._shot_method == "ext-copy-capture" or (
+            self._shot_method is None and self._shot_methods()[:1] == ["ext-copy-capture"]
+        ):
+            try:
+                img = wl_capture.capture_region(left, top, width, height)
+                self._shot_method = "ext-copy-capture"
+                return img if img.size == (width, height) else img.resize((width, height), Image.LANCZOS)
+            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported, OSError):
+                if self._shot_method == "ext-copy-capture":
+                    raise
+                skip = {"ext-copy-capture"}
+        else:
+            skip = set()
         # grim captures just the requested region (`-g "x,y wxh"`): on 4K a small region is far
         # cheaper than a full shot plus crop. Tried first only where grim leads the method order
         # (wlroots); on GNOME/KDE it is a long shot, used once it has actually worked.
@@ -695,7 +857,8 @@ class WaylandBackend(Backend):
             except (BackendError, OSError):
                 if self._shot_method == "grim":
                     raise
-        full = self._full_shot()
+                skip.add("grim")
+        full = self._full_shot(skip=skip)
         root = self.monitors()[0]
         if full.size != (root["width"], root["height"]):  # HiDPI: physical -> logical pixels
             full = full.resize((root["width"], root["height"]), Image.LANCZOS)
@@ -709,14 +872,21 @@ class WaylandBackend(Backend):
         write a PNG file per frame, so the server skips settle polling (repeated grabs) and uses a
         short fixed sleep instead. Follows the method in use, or the one that would be tried first."""
         method = self._shot_method or (self._shot_methods()[:1] or [None])[0]
-        return method == "grim"
+        return method in ("grim", "ext-copy-capture")
 
     @property
     def cursor_is_real(self) -> bool:
-        """Does cursor() read the real pointer? KDE: only if `kdotool getmouselocation` answers."""
+        """Does cursor() read the real pointer? KDE: kdotool. COSMIC: ext-image-copy-capture cursor session."""
         if self._cursor_real is None:
             self._cursor_real = False
-            if self._has("kdotool"):
+            if self.compositor == "cosmic":
+                if self._has_ext_capture():
+                    try:
+                        if wl_capture.cursor_position() is not None:
+                            self._cursor_real = True
+                    except (wl_capture.CaptureError, wl_capture.CaptureUnsupported):
+                        pass
+            elif self._has("kdotool"):
                 try:
                     self._real_cursor()
                     self._cursor_real = True
@@ -729,6 +899,14 @@ class WaylandBackend(Backend):
         self._cursor_real = bool(value)
 
     def _real_cursor(self) -> tuple[int, int]:
+        if self.compositor == "cosmic":
+            try:
+                pos = wl_capture.cursor_position()
+            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported) as e:
+                raise BackendError(f"cursor position failed: {e}")
+            if pos is None:
+                raise BackendError("cursor position unavailable (pointer outside outputs)")
+            return pos
         if self.compositor == "kde":
             return parse_kdotool_mouse(self._run("kdotool", "getmouselocation", "--shell", timeout=3).decode())
         x, y = self._run("hyprctl", "cursorpos", timeout=3).decode().split(",")
@@ -790,13 +968,20 @@ class WaylandBackend(Backend):
 
     # ---------------- dotool ----------------
     def _dotoold_pipe(self) -> str | None:
-        """dotoold's FIFO when it exists and we may write it (dotoolc itself checks for a reader)."""
+        """dotoold's FIFO when it exists with a live reader (O_NONBLOCK open avoids hanging 5s on a stale FIFO)."""
         p = dotool_pipe()
         try:
             st = os.stat(p)
         except OSError:
             return None
-        return p if stat.S_ISFIFO(st.st_mode) and os.access(p, os.W_OK) and self._has("dotoolc") else None
+        if not (stat.S_ISFIFO(st.st_mode) and os.access(p, os.W_OK) and self._has("dotoolc")):
+            return None
+        try:
+            fd = os.open(p, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(fd)
+        except OSError:
+            return None
+        return p
 
     def _no_dotool(self) -> BackendError:
         return BackendError(f"the mouse on {self.compositor} works only through dotool, which is not installed "
@@ -819,10 +1004,15 @@ class WaylandBackend(Backend):
         self._dotool_child(data)
 
     @staticmethod
-    def _drain(stream, sink: list[str]) -> None:
+    def _drain(stream, sink, lock: threading.Lock | None = None) -> None:
         try:
             for raw in iter(stream.readline, b""):
-                sink.append(raw.decode(errors="replace").strip())
+                line = raw.decode(errors="replace").strip()
+                if lock is not None:
+                    with lock:
+                        sink.append(line)
+                else:
+                    sink.append(line)
         except (OSError, ValueError):
             pass
 
@@ -831,16 +1021,19 @@ class WaylandBackend(Backend):
         if p is None or p.poll() is not None:
             try:
                 p = subprocess.Popen(["dotool"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE)
+                                     stderr=subprocess.PIPE, start_new_session=True)
             except OSError as e:
                 raise BackendError(f"dotool failed to start: {e}")
-            self._dotool_proc, self._dotool_err = p, []
-            threading.Thread(target=self._drain, args=(p.stderr, self._dotool_err), daemon=True).start()
+            with self._dotool_lock:
+                self._dotool_err.clear()
+            self._dotool_proc = p
+            threading.Thread(target=self._drain, args=(p.stderr, self._dotool_err, self._dotool_lock), daemon=True).start()
             time.sleep(DOTOOL_INIT_DELAY)  # let the compositor register the new virtual devices
             if p.poll() is not None:
                 self._dotool_proc = None
                 time.sleep(0.05)  # let the drain thread catch the last words
-                err = "; ".join(e for e in self._dotool_err if e) or f"code {p.poll()}"
+                with self._dotool_lock:
+                    err = "; ".join(e for e in self._dotool_err if e) or f"code {p.poll()}"
                 raise BackendError(f"dotool exited: {err[-300:]}. It needs access to /dev/uinput: {INSTALL['dotool']}")
         try:
             p.stdin.write(data)
@@ -848,9 +1041,11 @@ class WaylandBackend(Backend):
         except (OSError, ValueError) as e:
             self._dotool_proc = None
             raise BackendError(f"dotool did not accept the command ({e}): retry, the process will be restarted")
-        bad = [e for e in self._dotool_err if "WARNING" in e]
+        with self._dotool_lock:
+            bad = [e for e in self._dotool_err if "WARNING" in e]
+            if bad:
+                self._dotool_err.clear()
         if bad:
-            del self._dotool_err[:]
             raise BackendError("dotool: " + "; ".join(bad)[-300:])
 
     def _mouse_via_dotool(self) -> bool:
@@ -861,8 +1056,8 @@ class WaylandBackend(Backend):
     # ---------------- virtual pointer (wlroots) ----------------
     def _vptr(self) -> VirtualPointer | None:
         """The virtual mouse if the compositor lists the protocol (its registry decides), else None and
-        the reason in _pointer_why. Hyprland, KDE and GNOME have their own ways and are not asked."""
-        if self.compositor in ("hyprland", "kde", "gnome") or self._pointer_why == MANAGER:
+        the reason in _pointer_why. Hyprland, KDE, GNOME and COSMIC have their own ways and are not asked."""
+        if self.compositor in ("hyprland", "kde", "gnome", "cosmic") or self._pointer_why == MANAGER:
             return None
         if self._pointer is None or self._pointer.closed:
             self._pointer = None
@@ -901,6 +1096,11 @@ class WaylandBackend(Backend):
                       str(max(0, y - root["top"])), timeout=5)
         elif self._mouse_via_dotool():
             self._dotool(dotool_mouseto(x, y, self.monitors()[0]))
+        elif self._use_uinput():
+            try:
+                self._uinput_dev().move(x, y, self.monitors()[0])
+            except UInputError as e:
+                raise BackendError(str(e))
         elif self.compositor == "kde":
             raise self._no_dotool()
         elif self._ydo_is_legacy():
@@ -924,6 +1124,13 @@ class WaylandBackend(Backend):
             order = codes if down else list(reversed(codes))
             self._dotool(("keydown " if down else "keyup ") + " ".join(f"k:{c}" for c in order))
             return
+        if self._use_uinput():
+            try:
+                dev = self._uinput_dev()
+                dev.keys_down(codes) if down else dev.keys_up(codes)
+                return
+            except UInputError as e:
+                raise BackendError(str(e))
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x cannot hold modifiers: install ydotool >= 1.0")
         self._ydo_checked("key", *[f"{c}:{1 if down else 0}" for c in (codes if down else reversed(codes))])
@@ -938,6 +1145,11 @@ class WaylandBackend(Backend):
             raise self._no_pointer("holding a mouse button (drag)")
         elif self._has("dotool"):
             self._dotool(f"button{'down' if down else 'up'} {button}")
+        elif self._use_uinput():
+            try:
+                self._uinput_dev().button(button, down)
+            except UInputError as e:
+                raise BackendError(str(e))
         elif self.compositor == "kde":
             raise self._no_dotool()
         elif self._ydo_is_legacy():
@@ -963,8 +1175,18 @@ class WaylandBackend(Backend):
                 held = True  # before pressing: a half-done press is released too
                 self._hold(mods, True)
             n = max(1, min(clicks, 3))
-            if self._vptr() is None and self._has("dotool"):  # one write: dotool spaces clicks by 30 ms, a sure double click
-                self._dotool(*[f"click {button}"] * n)
+            if self._vptr() is None and self._has("dotool"):
+                for i in range(n):
+                    if i:
+                        time.sleep(0.03)
+                    self.check_stop()
+                    self._dotool(f"click {button}")
+                n = 0
+            elif self._vptr() is None and self._use_uinput():
+                try:
+                    self._uinput_dev().click(button, n)
+                except UInputError as e:
+                    raise BackendError(str(e))
                 n = 0
             for i in range(n):
                 if i:
@@ -1042,6 +1264,12 @@ class WaylandBackend(Backend):
             line = {"up": "wheel 1", "down": "wheel -1", "left": "hwheel -1", "right": "hwheel 1"}[direction]
             self._dotool(*[line] * n)
             return
+        if self._use_uinput():
+            try:
+                self._uinput_dev().scroll(direction, n)
+                return
+            except UInputError as e:
+                raise BackendError(str(e))
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x cannot scroll: install ydotool >= 1.0 or use the Page_Down key")
         # REL_WHEEL > 0 is up, REL_HWHEEL > 0 is right
@@ -1052,22 +1280,33 @@ class WaylandBackend(Backend):
             time.sleep(0.02)
 
     def _use_wtype(self) -> bool:
+        if self.compositor == "cosmic":
+            pref = os.environ.get("DESKTOP_COSMIC_KEYS", "auto").strip().lower()
+            if pref in ("uinput", "dotool", "ydotool"):
+                return False
+            return self._has("wtype")
         return self.wlroots and self._has("wtype")
 
     def keys(self, combos: list[str]) -> None:
         wtype = self._use_wtype()
+        uinput = not wtype and self._use_uinput()
         for i, combo in enumerate(combos):
             if i:
                 time.sleep(0.06)
             self.check_stop()
             if wtype:
                 self._run("wtype", *wtype_args(combo), *WTYPE_FLUSH, timeout=10)
+            elif uinput:
+                try:
+                    self._uinput_dev().key_combo(keycodes(combo))
+                except UInputError as e:
+                    raise BackendError(str(e))
             elif self._ydo_is_legacy():
                 raise BackendError("ydotool 0.1.x does not accept key codes: install ydotool >= 1.0 or wtype")
             else:
                 self._ydo_checked("key", *ydotool_key_args(combo))
 
-    _down: tuple[int, ...] = ()  # key codes that hold() keeps down right now (ydotool)
+    _down: tuple[int, ...] = ()  # key codes that hold() keeps down right now (ydotool/uinput)
 
     def hold(self, combo: str, ms: int, wait) -> None:
         if self._use_wtype():
@@ -1088,6 +1327,22 @@ class WaylandBackend(Backend):
                     self._wtype_release(p)
                 self._wtype_holder = None
             return
+        if self._use_uinput():
+            codes = keycodes(combo)
+            self._down = tuple(codes)
+            try:
+                dev = self._uinput_dev()
+                dev.keys_down(codes)
+                wait()
+            except UInputError as e:
+                raise BackendError(str(e))
+            finally:
+                self._down = ()
+                try:
+                    self._uinput_dev().keys_up(codes)
+                except UInputError:
+                    pass
+            return
         if self._ydo_is_legacy():
             raise BackendError("ydotool 0.1.x cannot hold a key: install ydotool >= 1.0 or wtype")
         codes = keycodes(combo)
@@ -1106,7 +1361,7 @@ class WaylandBackend(Backend):
         if not text:
             return
         wtype = self._use_wtype()
-        if not wtype and not (self._has("wl-copy") and self._has("wl-paste")):
+        if not wtype and not self._has_data_control() and not (self._has("wl-copy") and self._has("wl-paste")):
             raise BackendError(f"typing text needs wl-clipboard ({INSTALL['wl-clipboard']}) or wtype")
         terminal = self.terminal_paste_combo()
         combo = terminal or "ctrl+v"
@@ -1115,7 +1370,7 @@ class WaylandBackend(Backend):
             plan = ([("text", line)] if line else []) + ([("return", "")] if enter else [])
         else:
             plan = text_plan(text)
-        clip = self._has("wl-copy") and self._has("wl-paste")
+        clip = self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste"))
         if wtype and clip and any(k == "text" and not c.isascii() for k, c in plan):
             wtype = False  # wtype 0.4 mangles non-ASCII in Chromium ("Привет" -> "ривет"): paste instead
         if wtype:
@@ -1130,21 +1385,34 @@ class WaylandBackend(Backend):
 
     def _paste_plan(self, plan: list[tuple[str, str]], combo: str) -> None:
         """Run a text_plan through the clipboard: each text chunk is copied and pasted with combo,
-        the other steps are keys. The previous clipboard comes back in `finally`, so the agent's
-        text never stays there, even when a paste or key press fails halfway."""
+        the other steps are keys. On COSMIC prefers native ext-data-control (no wl-copy 2.2.1 focus
+        flash, always marks SECRET_HINT)."""
         sel = ["--primary"] if combo == "shift+Insert" else []
         saved = self._clip_get(sel) if any(k == "text" for k, _ in plan) else None
         data = None
+        use_native = not sel and self._has_data_control()
         try:
             for kind, chunk in plan:
                 if kind == "text":
                     data = chunk.encode()
-                    self._clip_set(data, sel + self._sensitive())
-                    time.sleep(0.05)
-                    self.keys([combo])
-                    # Electron/Chromium read the clipboard asynchronously: wait until the screen
-                    # reacted (server hook) or 0.6 s passed, before the clipboard changes again
-                    self.wait_after_paste(0.6)
+                    owner = None
+                    if use_native:
+                        try:
+                            owner = WlClipOwner({"text/plain;charset=utf-8": chunk, "UTF8_STRING": chunk,
+                                                 "text/plain": chunk, SECRET_HINT: "secret"})
+                        except ClipOwnerError:
+                            owner = None
+                    if owner is not None:
+                        try:
+                            self.keys([combo])
+                            self.wait_after_paste(0.6)
+                        finally:
+                            owner.release()
+                    else:
+                        self._clip_set(data, sel + self._sensitive())
+                        time.sleep(0.05)
+                        self.keys([combo])
+                        self.wait_after_paste(0.6)
                 else:
                     self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
         finally:
@@ -1197,6 +1465,11 @@ class WaylandBackend(Backend):
 
     def clip_read(self) -> str | None:
         def types() -> list[str]:
+            if self._has_data_control():
+                try:
+                    return data_control_list_types()
+                except Exception:
+                    pass
             try:
                 return self._run("wl-paste", "--list-types", timeout=2).decode().split("\n")
             except BackendError as e:
@@ -1206,6 +1479,11 @@ class WaylandBackend(Backend):
         return clipboard.read(lambda: [t for t in types() if t], self._clip_bytes)
 
     def _clip_bytes(self, mime: str) -> bytes:
+        if self._has_data_control():
+            try:
+                return data_control_read(mime)
+            except Exception:
+                pass
         return self._run("wl-paste", "--no-newline", "--type", mime, timeout=3)
 
     def clip_write(self, text: str) -> None:
@@ -1214,6 +1492,17 @@ class WaylandBackend(Backend):
             self._clip_set(data, [])
             ok = self._clip_bytes("text/plain;charset=utf-8") == data
         else:
+            if self._has_data_control():
+                try:
+                    data_control_clear()
+                    ok = not self.clip_read()
+                    if not ok:
+                        raise BackendError("copying is NOT confirmed: the clipboard holds something else now")
+                    return
+                except BackendError:
+                    raise
+                except Exception:
+                    pass
             self._run("wl-copy", "--clear", timeout=3)
             ok = not self.clip_read()
         if not ok:
@@ -1291,6 +1580,11 @@ class WaylandBackend(Backend):
             except BackendError:
                 active = ""
             return parse_hypr_clients(self._json("hyprctl", "clients", "-j"), active)
+        if self.compositor == "cosmic" and self._has_cosmic_windows():
+            try:
+                return self._cosmic_tracker_obj().windows()
+            except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported) as e:
+                raise BackendError(str(e))
         if self.compositor == "kde" and self._has("kdotool"):
             return self._kde_windows()
         if self.compositor == "gnome":
@@ -1302,7 +1596,7 @@ class WaylandBackend(Backend):
     def window_ids(self, active_only: bool = False) -> dict | None:
         """KDE: two kdotool calls (one for the active window alone) instead of several per window.
         GNOME: one call to the extension; the AT-SPI list is too slow to read around every action."""
-        if self.compositor in ("sway", "hyprland"):
+        if self.compositor in ("sway", "hyprland") or (self.compositor == "cosmic" and self._has_cosmic_windows()):
             return super().window_ids(active_only)
         if self.compositor == "kde" and self._has("kdotool"):
             active = self._run("kdotool", "getactivewindow", timeout=5, check=False).decode().strip()
@@ -1310,7 +1604,11 @@ class WaylandBackend(Backend):
                 return {"active": active, "ids": None}
             ids = self._run("kdotool", "search", "--limit", "200", ".*", timeout=5).decode().split()
             return {"active": active, "ids": dict.fromkeys(ids)} if ids else None
-        raw = self._gnome_ext("List") if self.compositor == "gnome" and not active_only else None
+        if self.compositor != "gnome":
+            return None
+        raw = self._gnome_ext("List") if not active_only else None
+        if raw is None:
+            return None
         rows = [w for w in json.loads(raw or "[]") if w.get("window_type", 0) in (0, "0", "NORMAL", None)]
         return {"active": next((str(w["id"]) for w in rows if w.get("focus")), ""),
                 "ids": {str(w["id"]): w.get("title") for w in rows}} if rows else None
@@ -1358,6 +1656,8 @@ class WaylandBackend(Backend):
         getactivewindow do; the GNOME Window Calls extension does; AT-SPI STATE_ACTIVE does not."""
         if self.compositor in ("sway", "hyprland"):
             return True
+        if self.compositor == "cosmic":
+            return self._has_cosmic_windows()
         if self.compositor == "kde":
             return self._has("kdotool")
         if self.compositor == "gnome":
@@ -1471,6 +1771,11 @@ class WaylandBackend(Backend):
             self._run("swaymsg", f"[con_id={int(wid)}] focus", timeout=5)
         elif self.compositor == "hyprland":
             self._run("hyprctl", "dispatch", "focuswindow", f"address:{wid}", timeout=5)
+        elif self.compositor == "cosmic" and self._has_cosmic_windows():
+            try:
+                self._cosmic_tracker_obj().action(wid, "activate")
+            except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported) as e:
+                raise BackendError(str(e))
         elif self.compositor == "kde":
             self._run("kdotool", "windowactivate", wid, timeout=5)
         elif self.compositor == "gnome":
@@ -1481,7 +1786,15 @@ class WaylandBackend(Backend):
 
     def window_do(self, window: dict, action: str, box: tuple[int, int] | None = None) -> None:
         wid, two = str(window["id"]), [str(v) for v in box or ()]
-        if self.compositor == "kde" and self._has("kdotool"):  # not tried on a real KDE yet
+        if self.compositor == "cosmic" and self._has_cosmic_windows():
+            if action in ("move", "resize"):
+                raise BackendError(f"COSMIC Wayland protocol does not support {action}: nothing was done")
+            cact = ("unminimize" if window.get("hidden") else "unmaximize") if action == "restore" else action
+            try:
+                self._cosmic_tracker_obj().action(wid, cact)
+            except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported) as e:
+                raise BackendError(str(e))
+        elif self.compositor == "kde" and self._has("kdotool"):  # not tried on a real KDE yet
             state = "minimized" if window["hidden"] else "maximized"
             cmd = {"close": ("windowclose", wid), "minimize": ("windowminimize", wid),
                    "maximize": ("windowstate", "--add", "maximized", wid), "restore": ("windowstate", "--remove", state, wid),
@@ -1504,6 +1817,14 @@ class WaylandBackend(Backend):
                                + (" without kdotool" if self.compositor == "kde" else ""))
 
     def window_maximized(self, window: dict) -> bool | None:
+        if self.compositor == "cosmic" and self._has_cosmic_windows():
+            if isinstance(window.get("maximized"), bool):
+                return window["maximized"]
+            try:
+                cur = next((w for w in wl_cosmic.windows() if w["id"] == str(window["id"])), None)
+                return cur.get("maximized") if cur else None
+            except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported):
+                return None
         info = (self._kwin_info(str(window["id"])) if self.compositor == "kde" else None) or {}
         both = [info.get(k) for k in ("maximizeHorizontal", "maximizeVertical")]
         if None in both:
@@ -1533,8 +1854,11 @@ class WaylandBackend(Backend):
             # classify by the real program (past env/flatpak run/sh -c) and the id, never the raw line
             if accessibility and argv and (is_chromium_like(target)
                                            or is_chromium_like(desktop_entry.desktop_program(argv))):
+                prog = desktop_entry.desktop_program(argv) or target
+                already = chromium_running(prog, _procs())
                 self._spawn(*argv, "--force-renderer-accessibility", env=env)
-                return f"launched {target}.desktop with --force-renderer-accessibility{more}{restart}"
+                note = RESTART_NOTE if already else ""
+                return f"launched {target}.desktop with --force-renderer-accessibility{more}{note}"
             if self._has("gtk-launch"):
                 self._spawn("gtk-launch", target, env=env)
             elif argv:
@@ -1556,6 +1880,8 @@ class WaylandBackend(Backend):
         if not script.exists():
             raise BackendError("atspi.py not found")
         env = {"ATSPI_GEOM": f'{w["x"]},{w["y"]},{w["w"]},{w["h"]}'}
+        if w.get("app"):
+            env["ATSPI_APP_ID"] = str(w["app"])
         if self.compositor == "sway" and "cx" in w:
             # Ask for WINDOW_COORDS: we know exactly where the client surface sits (sway window_rect).
             # A helper that honours it answers with "coords": "window"; an older one ignores it.
@@ -1633,6 +1959,8 @@ class WaylandBackend(Backend):
         steps, down = [], self._down
         if self._pointer is not None:
             steps.append(self._pointer.release)
+        if self._uinput is not None:
+            steps.append(self._uinput.release_all)
         if self._wtype_holder is not None:
             steps.append(lambda: self._wtype_release(self._wtype_holder))
         try:
@@ -1653,9 +1981,21 @@ class WaylandBackend(Backend):
                 step()
             except Exception:
                 pass
+        if self._dotool_proc is not None and self._dotool_proc.poll() is None:
+            try:
+                if self._dotool_proc.stdin:
+                    self._dotool_proc.stdin.close()
+                self._dotool_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self._dotool_proc.terminate()
+                except Exception:
+                    pass
+            self._dotool_proc = None
 
     def idle_ms(self) -> int | None:
-        return None
+        idle = self._ensure_idle()
+        return idle.idle_ms() if idle is not None else None
 
     def terminal_paste_combo(self) -> str | None:
         return self._paste_combo_for(self._active_app())
@@ -1673,11 +2013,7 @@ class WaylandBackend(Backend):
 
     @staticmethod
     def _paste_combo_for(app: str) -> str | None:
-        if any(t in app for t in LEGACY_TERMINALS):
-            return "shift+Insert"
-        if any(t in app for t in TERMINALS) or app.endswith(("ptyxis", "console")):
-            return "ctrl+shift+v"
-        return None
+        return paste_combo_for(app)
 
     def _doctor_shot(self, mons: list[dict] | None = None) -> tuple[bool, str]:
         """Which screenshot method grab() would use, testing only cheap paths. Never calls the portal:
@@ -1690,7 +2026,13 @@ class WaylandBackend(Backend):
         for i, m in enumerate(methods):
             rest = f" (fallbacks: {', '.join(methods[i + 1:])})" if methods[i + 1:] else ""
             rest += "; " + "; ".join(failed) if failed else ""
-            if m == "grim":
+            if m == "ext-copy-capture":
+                try:
+                    img = wl_capture.capture_screen()
+                    return True, f"ext-image-copy-capture-v1, test capture {img.width}x{img.height}{rest}"
+                except (wl_capture.CaptureError, wl_capture.CaptureUnsupported, OSError) as e:
+                    failed.append(f"ext-image-copy-capture-v1 failed: {e}")
+            elif m == "grim":
                 try:
                     Image.open(io.BytesIO(self._run("grim", "-t", "png", "-g", f"{ox},{oy} 1x1", "-",
                                                          timeout=5))).load()
@@ -1753,6 +2095,8 @@ class WaylandBackend(Backend):
                          "through dotool" if dotool else f"through {ydo_note}"))
         elif dotool:
             mouse = (None, f"dotool (not tested live on {self.compositor})" + unprobed)
+        elif self._use_uinput():
+            mouse = (None, "direct /dev/uinput: movement, clicks, scroll, drag, modifiers" + unprobed)
         else:
             mouse = ((None, ydo_note + unprobed) if ydo_ok else (False, ydo_note))
         if self.may_probe() and mouse[0] is not False:
@@ -1828,12 +2172,31 @@ class WaylandBackend(Backend):
                          "sudo ydotoold) and give access to /dev/uinput (input group or a udev rule). "
                          "Pointer acceleration distorts moves: use the flat profile"))
         if self._use_wtype():
-            clip = self._has("wl-copy") and self._has("wl-paste")
+            clip = self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste"))
+            clip_src = "native ext-data-control-v1 (marks SECRET_HINT)" if self._has_data_control() else "wl-copy"
             rows.append(("keyboard and text", True, "wtype (layout-aware); non-ASCII text is " + (
-                "pasted through wl-copy, the clipboard is restored" if clip else
+                f"pasted through {clip_src}, the clipboard is restored" if clip else
                 f"also typed by wtype: Chromium mangles it, install wl-clipboard ({INSTALL['wl-clipboard']})")))
+            if self.compositor == "cosmic":
+                xkb = Path.home() / ".config/cosmic/com.system76.CosmicComp/v1/xkb_config"
+                if xkb.exists():
+                    try:
+                        raw_xkb = xkb.read_text(errors="replace").strip()
+                        if not raw_xkb or "(" not in raw_xkb or ")" not in raw_xkb:
+                            rows.append(("xkb_config", False, f"{xkb} looks empty or malformed (cosmic-comp#3185: wtype keymap may stick)"))
+                    except OSError:
+                        rows.append(("xkb_config", None, f"cannot read {xkb}"))
+        elif self._use_uinput():
+            native_dc = self._has_data_control()
+            clip = native_dc or (self._has("wl-copy") and self._has("wl-paste"))
+            rows.append(("keyboard", True, "direct /dev/uinput (US layout key codes)"))
+            if native_dc:
+                rows.append(("text input", True, "native ext-data-control-v1 (no focus flash, marks SECRET_HINT) + /dev/uinput paste"))
+            else:
+                rows.append(("text input", clip, "wl-copy + paste keys through /dev/uinput, the clipboard is restored"
+                             if clip else f"no wl-clipboard: {INSTALL['wl-clipboard']}"))
         else:
-            clip = self._has("wl-copy") and self._has("wl-paste")
+            clip = self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste"))
             rows.append(("keyboard", ydo_full, "ydotool (US layout key codes)" if ydo_full else
                          f"needs a working ydotool >= 1.0: {ydo_note}"))
             if clip and ydo_full:
@@ -1845,11 +2208,37 @@ class WaylandBackend(Backend):
             rows.append(("text input", clip and ydo_full, text_note))
             if self.wlroots:
                 rows.append(("wtype", False, f"better for wlroots: {INSTALL['wtype']}"))
-        src = "kdotool getmouselocation" if self.compositor == "kde" else "hyprctl cursorpos"
+        if self.compositor == "cosmic":
+            if self._has("grim") and not self._grim_supports_ext_capture():
+                gv = ".".join(str(x) for x in self._grim_ver or ()) or "unknown"
+                rows.append(("grim", None, f"version {gv} < 1.5.0 lacks ext-image-copy-capture-v1 on COSMIC (native capture is used instead)"))
+            if self._has("wl-copy"):
+                if self._wl_clip_ver is None:
+                    self._wl_clip_ver = self._tool_version("wl-copy", "--version") or ()
+                if self._wl_clip_ver and self._wl_clip_ver < (2, 3, 0):
+                    wv = ".".join(str(x) for x in self._wl_clip_ver)
+                    note = f"version {wv} < 2.3.0 lacks ext-data-control-v1/--sensitive"
+                    if self._has_data_control():
+                        note += " (native ext-data-control-v1 is used instead)"
+                    rows.append(("wl-clipboard", None, note))
+            if env.get("DESKTOP_CURSOR", "").strip().lower() not in ("", "0", "false", "no", "off"):
+                try:
+                    p = subprocess.run([SYS_PY, "-I", "-c", "import gi; gi.require_version('GtkLayerShell', '0.1')"],
+                                       capture_output=True, timeout=5)
+                    if p.returncode != 0:
+                        rows.append(("cursor overlay", False, "missing gir1.2-gtklayershell-0.1 for DESKTOP_CURSOR=1"))
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        src = ("ext-image-copy-capture cursor session" if self.compositor == "cosmic"
+               else "kdotool getmouselocation" if self.compositor == "kde" else "hyprctl cursorpos")
         rows.append(("cursor position", self.cursor_is_real,
                      src if self.cursor_is_real else "cannot be read: the last position we moved to is remembered"))
         win = {"sway": "swaymsg get_tree", "hyprland": "hyprctl clients"}.get(self.compositor)
-        if self.compositor == "kde":
+        if self.compositor == "cosmic":
+            win = "ext-foreign-toplevel-list + zcosmic-toplevel-info" if self._has_cosmic_windows() else None
+            if not win:
+                rows.append(("windows", False, "COSMIC toplevel protocols unavailable, fallback: AT-SPI"))
+        elif self.compositor == "kde":
             win = "kdotool" if self._has("kdotool") else None
             if not win:
                 rows.append(("windows", False, f"no kdotool ({INSTALL['kdotool']}), fallback: AT-SPI"))
@@ -1867,7 +2256,13 @@ class WaylandBackend(Backend):
                          "(DESKTOP_ATSPI_COORDS=absolute|window to set it explicitly)" if ok else INSTALL["pyatspi"]))
         except (OSError, subprocess.TimeoutExpired) as e:
             rows.append(("AT-SPI", False, str(e)))
-        if self.cursor_is_real:
+        idle_obj = self._ensure_idle() if self.compositor == "cosmic" else None
+        if idle_obj is not None:
+            if idle_obj.version >= 2:
+                rows.append(("human detector", True, "ext-idle-notifier-v1 v2 (mouse and keyboard, ignores video inhibitors)"))
+            else:
+                rows.append(("human detector", True, "ext-idle-notifier-v1 v1 (mouse and keyboard; video inhibitors may suppress it)"))
+        elif self.cursor_is_real:
             rows.append(("human detector", True, "mouse only: pauses if the pointer left the spot where the agent "
                          "left it; the human's keyboard is not noticed (Wayland has no common idle counter)"))
         else:
