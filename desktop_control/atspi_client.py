@@ -31,7 +31,7 @@ from pathlib import Path
 from .backends.base import BackendError
 
 SCRIPT = Path(__file__).resolve().with_name("atspi.py")
-ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS")
+ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS", "ATSPI_APP_ID")
 # The worker talks to the session these point at: a change means a new worker.
 SESSION_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XDG_RUNTIME_DIR")
 
@@ -122,7 +122,7 @@ class _Worker:
             self.proc.wait(timeout=2)
         except Exception:
             pass
-        for f in (self.proc.stdin, self.proc.stdout):
+        for f in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             try:
                 f.close()
             except Exception:

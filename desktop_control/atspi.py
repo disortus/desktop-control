@@ -52,7 +52,7 @@ REQ_ENV = {"env": os.environ}
 # Words that mark a secret field (GTK 4 heuristic). Short ones only as whole words: "PIN" is not in
 # "Spinning" or "Shipping". Plain "код" and "ключ" are left out on purpose: they would
 # hit "почтовый код" and "ключевые слова". "Секретарь" is a job, not a secret.
-SECRET = re.compile(r"password|passwd|парол|\bpin\b|passphrase|token|токен|secret(?!ar)|секрет(?!ар)|api[_ -]?key"
+SECRET = re.compile(r"password|passwd|парол|\bpin\b|\bпин(?:-?код)?\b|passphrase|token|токен|secret(?!ar)|секрет(?!ар)|api[_ -]?key"
                     r"|\botp\b|\btotp\b|\b2fa\b|\bcvv\b|\bcvc\b|одноразов|код подтверждения", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),
@@ -129,12 +129,35 @@ def extents(node):
     return _ext(node, pyatspi.DESKTOP_COORDS)
 
 
+class AmbiguousWindow(Exception):
+    """Multiple AT-SPI windows matched the same title when pid was unknown."""
+
+
+def _norm_app_parts(name):
+    raw = (name or "").strip().casefold()
+    if not raw:
+        return set()
+    parts = raw.split(".")
+    out = {raw, re.sub(r"[-_\s]+", "", raw)}
+    for p in parts:
+        out.add(p)
+        out.add(re.sub(r"[-_\s]+", "", p))
+    return out - {""}
+
+
 def frame(pid, title):
+    app_id = REQ_ENV["env"].get("ATSPI_APP_ID", "")
+    want_app = _norm_app_parts(app_id) if (pid == 0 and app_id) else set()
     mine, others = [], []
     for app in pyatspi.Registry.getDesktop(0):
         try:
             wins = [w for w in app if w is not None]
-            (mine if app.get_process_id() == pid else others).extend(wins)
+            if pid and app.get_process_id() == pid:
+                mine.extend(wins)
+            elif want_app and (_norm_app_parts(getattr(app, "name", "") or "") & want_app):
+                mine.extend(wins)
+            else:
+                others.extend(wins)
         except Exception:
             continue
     if REQ_ENV["env"].get("ATSPI_GEOM") and len(mine) > 1:
@@ -144,18 +167,26 @@ def frame(pid, title):
     tests = [lambda w: w.name == title]
     if title:  # "" is a substring of every name: no fuzzy title match then
         tests.append(lambda w: bool(w.name) and (w.name in title or title in w.name))
-    pools = [(mine, tests + [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True])]
+    for test in tests + [lambda w: w.getState().contains(pyatspi.STATE_ACTIVE), lambda w: True]:
+        for w in mine:
+            try:
+                if test(w):
+                    return w
+            except Exception:
+                pass
     if title:  # Flatpak apps report a sandbox PID to the window manager, so title-only matches go last;
         # in a foreign process only the exact title counts (a partial one could be any app's window)
-        pools.append((others, tests[:1]))
-    for pool, pool_tests in pools:
-        for test in pool_tests:
-            for w in pool:
-                try:
-                    if test(w):
-                        return w
-                except Exception:
-                    pass
+        hits = []
+        for w in others:
+            try:
+                if w.name == title:
+                    hits.append(w)
+            except Exception:
+                pass
+        if pid == 0 and len(hits) > 1:
+            raise AmbiguousWindow(f'ambiguous window "{title}" in AT-SPI ({len(hits)} matches)')
+        if hits:
+            return hits[0]
     return None
 
 
@@ -547,7 +578,10 @@ def _lookup(pid, title):
 
 def _handle(argv, stdin, env, find):
     mode, pid, title = argv[0], int(argv[1]), argv[2]
-    found = find(pid, title)
+    try:
+        found = find(pid, title)
+    except AmbiguousWindow as e:
+        return {"error": str(e)}
     if found is None:
         return {"error": "window not found in AT-SPI"}
     w, CTX["gtk4"], rel = found
@@ -862,7 +896,7 @@ def main():
 
 # ---------------- serve: one long-lived worker ----------------
 
-ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS")
+ENV_KEYS = ("ATSPI_GEOM", "ATSPI_CONTENT", "ATSPI_COORDS", "ATSPI_APP_ID")
 
 
 class FrameCache:
