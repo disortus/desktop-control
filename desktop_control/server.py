@@ -1258,7 +1258,7 @@ def follow(be, way: list[tuple[int, int]]) -> None:
     legs = [math.dist(p, q) for p, q in zip(way, way[1:])]
     total = sum(legs)
     seconds = min(4.0, max(0.35, total / DRAG_SPEED))
-    start, done, last = _drag_clock(), 0.0, None
+    start, done, last, passed = _drag_clock(), 0.0, None, 0
     while done < total:
         u = min(1.0, (_drag_clock() - start) / seconds)
         done = min(max(done, total * u * u * u * (10 - 15 * u + 6 * u * u)), done + 40)
@@ -1266,6 +1266,11 @@ def follow(be, way: list[tuple[int, int]]) -> None:
         while i < len(legs) - 1 and rest_of > legs[i]:
             rest_of -= legs[i]
             i += 1
+        for corner in way[passed + 1:i + 1]:  # a step never cuts a corner
+            if corner != last:
+                be.move(*corner)
+                last = corner
+        passed = i
         (x, y), (x2, y2), k = way[i], way[i + 1], min(1.0, rest_of / (legs[i] or 1))
         if u >= 1 and done >= total - 1e-6:
             done, (x, y), k = total, way[-1], 0

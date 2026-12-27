@@ -64,8 +64,18 @@ def test_a_path_is_followed_through_every_point(fake):
     w = way(fake)
     assert w[-1] == (R * 300, R * 10)
     for p in ((R * 100, R * 200), (R * 200, R * 200)):
-        assert min(math.dist(p, q) for q in w) <= 12
+        assert p in w
     assert max(math.dist(a, b) for a, b in zip(w, w[1:])) <= 60
+
+
+def test_no_corner_is_cut_where_the_clock_is_coarse(fake, cursor, monkeypatch):
+    """time.monotonic() on Windows may stand still for 15 ms."""
+    clock = server._drag_clock
+    monkeypatch.setattr(server, "_drag_clock", lambda: clock() // 0.0156 * 0.0156)
+    points = [[100, 200], [110, 200], [110, 190], [200, 200]]
+    server.drag(10, 10, 300, 10, path=points)
+    w = way(fake)
+    assert [p for p in w if p in [real(*q) for q in points]] == [real(*q) for q in points] and w[-1] == real(300, 10)
 
 
 def test_a_wrong_path_presses_nothing(fake):
