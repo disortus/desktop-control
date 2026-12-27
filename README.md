@@ -1,5 +1,10 @@
 # desktop-control
 
+![Claude's cursor draws a whale of light, plays a beat and arranges windows](docs/demo.webp)
+
+<sub>Real tool calls on a hidden X11 display with `DESKTOP_CURSOR=1`. The moves are scripted, not chosen by a model.
+Filmed in slow motion and played at normal speed; transitions are edited.</sub>
+
 An MCP server plus a Claude Code skill that let Claude, or any MCP agent, work on a real
 desktop. It can take screenshots, click, type in any language, press shortcuts, switch and
 launch apps, press buttons through the accessibility tree, and find text on screen with OCR.
@@ -291,6 +296,8 @@ only (`0600`) and is rotated at `DESKTOP_AUDIT_MAX_MB` (5): `log.jsonl.1` to `.3
 `desktop-control report log.jsonl` sums it up: calls, failures and times per tool, error codes.
 
 ### The agent's cursor
+
+![desktop-control: Give Claude a cursor](docs/poster.png)
 
 `DESKTOP_CURSOR=1` shows where the agent points and what it is doing (Linux: X11 with a compositor, Wayland with
 layer-shell). It never takes clicks or keys. Off by default.
