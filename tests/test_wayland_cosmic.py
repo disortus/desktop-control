@@ -113,6 +113,7 @@ def test_wl_wire_send_with_fds_uses_sendmsg():
 
         def sendmsg(self, buffers, ancdata):
             self.calls.append((buffers, ancdata))
+            return len(buffers[0])
 
     c = wl_wire.Connection.__new__(wl_wire.Connection)
     c.sock = FakeSock()
@@ -138,22 +139,82 @@ def test_shm_to_image_formats(fmt, pixel, expected):
 
 
 def test_shm_to_image_transforms():
-    # 2x1 image: left=red, right=blue (XRGB8888 -> BGRX)
-    red = bytes((0, 0, 255, 0))
-    blue = bytes((255, 0, 0, 0))
-    buf = red + blue
-    rot90 = wl_capture.shm_to_image(buf, 2, 1, wl_capture.WL_SHM_XRGB8888, transform=1)
-    assert rot90.size == (1, 2)
-    flip = wl_capture.shm_to_image(buf, 2, 1, wl_capture.WL_SHM_XRGB8888, transform=4)
-    assert flip.getpixel((0, 0)) == (0, 0, 255) and flip.getpixel((1, 0)) == (255, 0, 0)
+    # 2x2 image with 4 distinct colors: [[A, B], [C, D]]
+    A, B, C, D = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)
+    src = Image.new("RGB", (2, 2))
+    src.putdata([A, B, C, D])
+
+    def forward(img, t):
+        if t == 0:
+            return img
+        if t == 1:
+            return img.transpose(Image.ROTATE_90)
+        if t == 2:
+            return img.transpose(Image.ROTATE_180)
+        if t == 3:
+            return img.transpose(Image.ROTATE_270)
+        if t == 4:
+            return img.transpose(Image.FLIP_LEFT_RIGHT)
+        if t == 5:
+            return img.transpose(Image.FLIP_LEFT_RIGHT).transpose(Image.ROTATE_90)
+        if t == 6:
+            return img.transpose(Image.FLIP_LEFT_RIGHT).transpose(Image.ROTATE_180)
+        return img.transpose(Image.FLIP_LEFT_RIGHT).transpose(Image.ROTATE_270)
+
+    for t in range(8):
+        fwd = forward(src, t)
+        assert wl_capture.apply_transform(fwd, t).tobytes() == src.tobytes(), f"transform {t} inverse failed"
+        # Also verify untransform_point matches exact pixel positions for every (x, y)
+        for y in range(2):
+            for x in range(2):
+                ux, uy, uw, uh = wl_capture.untransform_point(x, y, fwd.width, fwd.height, t)
+                assert (uw, uh) == (2, 2)
+                assert src.getpixel((ux, uy)) == fwd.getpixel((x, y)), f"point ({x},{y}) transform {t}"
+
     with pytest.raises(wl_capture.CaptureError):
-        wl_capture.shm_to_image(buf, 2, 1, 0xDEADBEEF)
+        wl_capture.shm_to_image(bytes(16), 2, 2, 0xDEADBEEF)
+
+
+def test_wl_output_geometry_unpacks_transform_after_strings():
+    c = wl_wire.Connection.__new__(wl_wire.Connection)
+    c.global_list = [("wl_output", 1, 4)]
+    c.globals = {"wl_output": 1}
+    c.next_id = 2
+    c.registry = 2
+    c.callbacks = set()
+    c.synced = 0
+    c.fds = []
+    c.events = []
+
+    def fake_bind(iface, ver=1, name=None):
+        nid = c.new_id()
+        return nid, ver
+
+    c.bind_version = fake_bind
+    c.send = lambda *a, **k: None
+
+    # make="Dell" (len 5, even-ish trap if read at offset 20!), model="U2723QE", transform=1 (90 CCW)
+    geom = (
+        struct.pack("=iiiii", 10, 20, 600, 340, 0)
+        + wl_wire.Connection.string("Dell")
+        + wl_wire.Connection.string("U2723QE")
+        + struct.pack("=i", 1)
+    )
+    def fake_rt():
+        # oid is 2
+        c.events = [(2, 0, geom), (2, 1, struct.pack("=Iii", 1, 3840, 2160))]
+    c.roundtrip = fake_rt
+    outs = wl_capture._query_outputs(c)
+    assert outs[0]["transform"] == 1
+    assert outs[0]["width"] == 2160 and outs[0]["height"] == 3840
 
 
 def test_cursor_to_logical_scaling():
     out = {"left": 1920, "top": 100, "width": 1280, "height": 720}
     assert wl_capture.cursor_to_logical(640, 360, out, (2560, 1440)) == (2240, 280)
     assert wl_capture.cursor_to_logical(100, 50, out, None) == (2020, 150)
+    # Transform=1 (90 CCW) on 720x1280 buffer -> upright 1280x720
+    assert wl_capture.cursor_to_logical(0, 0, {"left": 0, "top": 0, "width": 1280, "height": 720}, (720, 1280), transform=1) == (1279, 0)
 
 
 # ---------------- wl_cosmic ----------------
@@ -171,11 +232,8 @@ def test_parse_cosmic_randr():
 def test_idle_tracker_state_machine():
     now = [10.0]
     st = wl_idle.IdleTrackerState(200, clock=lambda: now[0])
-    assert st.idle_ms() == 0
-    now[0] = 10.05
-    assert st.idle_ms() == 50
+    assert st.idle_ms() is None  # unknown before first idled/resumed event
     now[0] = 10.5
-    assert st.idle_ms() == 200  # capped before first event
     st.on_idled()
     assert st.idle_ms() == 200
     now[0] = 12.0
@@ -294,9 +352,9 @@ def test_cosmic_uinput_actions(monkeypatch):
 
     class FakeUInput:
         def move(self, x, y, root): calls.append(("move", x, y))
-        def click(self, btn, n): calls.append(("click", btn, n))
+        def click(self, btn, n, check_stop=None): calls.append(("click", btn, n))
         def button(self, btn, down): calls.append(("button", btn, down))
-        def scroll(self, d, n): calls.append(("scroll", d, n))
+        def scroll(self, d, n, check_stop=None): calls.append(("scroll", d, n))
         def key_combo(self, codes): calls.append(("key", codes))
         def keys_down(self, codes): calls.append(("down", codes))
         def keys_up(self, codes): calls.append(("up", codes))
@@ -380,14 +438,42 @@ def test_app_rules_cosmic_normalization_and_exec_block(monkeypatch, tmp_path):
     (tmp_path / "com.system76.CosmicFiles.desktop").write_text(
         "[Desktop Entry]\nName=COSMIC Files\nExec=cosmic-files %U\n"
     )
+    (tmp_path / "my-py-app.desktop").write_text(
+        "[Desktop Entry]\nName=My Py App\nExec=python3 /opt/app/main.py\n"
+    )
     assert "com.system76.CosmicFiles" in desktop_entry.find_ids_by_exec("cosmic-files")
     rules = app_rules.AppRules({"DESKTOP_DENY_APPS": "com.system76.CosmicFiles"})
-    assert not rules.allowed("cosmic-files")
+    assert not rules.allowed("com.system76.CosmicFiles")
     assert rules.allowed("kate")
     assert not app_rules.AppRules({"DESKTOP_DENY_APPS": "kate"}).allowed("org.kde.kate")
     assert app_rules.AppRules({"DESKTOP_DENY_APPS": "kate"}).allowed("skate")
+    # Generic last segment of reverse-DNS must NOT collide across unrelated vendors
+    assert app_rules.AppRules({"DESKTOP_DENY_APPS": "com.acme.client"}).allowed("com.spotify.Client")
+    # Exec-based match blocks launch("cosmic-files") under DENY
     with pytest.raises(BackendError):
         rules.check_launch("cosmic-files")
+    # Exec-based match must NEVER expand ALLOW to an interpreter like python3
+    allow_rules = app_rules.AppRules({"DESKTOP_ALLOW_APPS": "my-py-app"})
+    with pytest.raises(BackendError):
+        allow_rules.check_launch("python3")
+
+
+def test_app_rules_liang_barsky_adjacent_tiles():
+    rules = app_rules.AppRules({"DESKTOP_ALLOW_APPS": "term,edit"})
+
+    class FakeBe:
+        def windows(self):
+            return [
+                {"id": "1", "app": "term", "x": 0, "y": 0, "w": 960, "h": 1200, "hidden": False},
+                {"id": "2", "app": "edit", "x": 960, "y": 0, "w": 960, "h": 1200, "hidden": False},
+            ]
+
+        def on_screen(self, rows):
+            return ([("1", (0, 0, 960, 1200)), ("2", (960, 0, 1920, 1200))], True)
+
+    rules.be = FakeBe()
+    # Must NOT fail with a phantom 1px gap between [0, 960) and [960, 1920)
+    rules.check_path((100, 500), (1500, 500))
 
 
 def test_app_rules_liang_barsky_check_path():
@@ -469,6 +555,7 @@ def test_cosmic_tracker_push_state_and_capabilities():
             self.events = []
             self.sent = []
             self._nid = 100
+            self.global_list = []
         def new_id(self):
             self._nid += 1
             return self._nid
@@ -525,10 +612,133 @@ def test_server_before_no_double_portal(monkeypatch):
 
 
 def test_atspi_cyrillic_pin_secret():
+    import pathlib
     import re
-    pat = re.compile(r"password|passwd|парол|\bpin\b|\bпин(?:-?код)?\b|passphrase", re.IGNORECASE)
-    for hit in ("ПИН-код", "пин код", "пин", "PIN"):
+    src = pathlib.Path(__file__).resolve().parents[1] / "desktop_control" / "atspi.py"
+    text = src.read_text(encoding="utf-8")
+    ns: dict = {"re": re}
+    # Extract and execute the real SECRET and _norm_app_parts definitions without requiring pyatspi
+    m_sec = re.search(r"^SECRET = .*?\n.*?\)$", text, re.M)
+    assert m_sec
+    exec(m_sec.group(0), ns)
+    pat = ns["SECRET"]
+    for hit in ("ПИН-код", "пин-кода", "пин-кодом", "пин код", "пин", "PIN"):
         assert pat.search(hit), hit
     for miss in ("спина", "пинцет", "шпинат", "spinning"):
         assert not pat.search(miss), miss
+    # Verify real _norm_app_parts drops generic reverse-DNS segments (org, com, gnome, system76)
+    m_gen = re.search(r"^_GENERIC_APP_TOKENS = .*?\n\}\)\n\n\ndef _norm_app_parts.*?(?=\n\n\ndef )", text, re.S | re.M)
+    assert m_gen
+    exec(m_gen.group(0), ns)
+    norm = ns["_norm_app_parts"]
+    assert not (norm("org.gnome.TextEditor") & norm("org.keepassxc.KeePassXC"))
+    assert not (norm("com.system76.CosmicTerm") & norm("com.system76.CosmicFiles"))
+    assert norm("com.system76.CosmicTerm") & norm("cosmic-term")
+
+
+def test_native_paste_plan_restores_clipboard_before_release(monkeypatch):
+    b = _cosmic(monkeypatch)
+    events = []
+
+    class FakeOwner:
+        def __init__(self, offers):
+            events.append(("own", set(offers)))
+
+        def owns(self):
+            events.append(("owns",))
+            return True
+
+        def release(self):
+            events.append(("release",))
+
+    monkeypatch.setattr(wl, "WlClipOwner", FakeOwner)
+    monkeypatch.setattr(b, "_clip_get", lambda sel: (wl.SECRET_HINT, b""))
+    monkeypatch.setattr(b, "keys", lambda combos: events.append(("keys", combos)))
+    monkeypatch.setattr(b, "wait_after_paste", lambda cap: events.append(("wait",)))
+    monkeypatch.setattr(wl, "data_control_clear", lambda *a, **k: events.append(("clear",)))
+
+    b._paste_plan([("text", "Привет")], "ctrl+v")
+    assert events[0][0] == "own" and wl.SECRET_HINT in events[0][1]
+    assert ("keys", ["ctrl+v"]) in events
+    assert events.index(("clear",)) < events.index(("release",))
+    assert b.clip_note == wl.SECRET_CLEARED
+
+
+def test_window_maximized_reads_live_tracker(monkeypatch):
+    b = _cosmic(monkeypatch)
+    stale = {"id": "w1", "maximized": False}
+    b._cosmic_tracker = type("T", (), {"windows": lambda self: [{"id": "w1", "maximized": True}]})()
+    assert b.window_maximized(stale) is True
+
+
+def test_cosmic_keys_modes_and_dotool_coexistence(monkeypatch):
+    b = _cosmic(monkeypatch)
+    monkeypatch.setattr(b, "_has", lambda tool: tool == "dotool")
+    # auto + installed dotool must still allow uinput for keys
+    monkeypatch.delenv("DESKTOP_COSMIC_KEYS", raising=False)
+    assert b._use_uinput() is False
+    assert b._use_uinput_keys() is True
+    # explicit dotool mode uses dotool for keys/hold
+    sent = []
+    monkeypatch.setenv("DESKTOP_COSMIC_KEYS", "dotool")
+    monkeypatch.setattr(b, "_dotool", lambda *lines: sent.extend(lines))
+    b.keys(["ctrl+l"])
+    assert sent == ["key k:29 k:38"]
+
+
+def test_cosmic_tracker_closed_sends_destroy_and_prunes():
+    tr = wl_cosmic.CosmicTracker()
+
+    class FakeC:
+        def __init__(self):
+            self.events = []
+            self.sent = []
+            self._nid = 100
+            self.global_list = []
+
+        def new_id(self):
+            self._nid += 1
+            return self._nid
+
+        def send(self, obj, op, args=b""):
+            self.sent.append((obj, op, args))
+
+        unpack_string = staticmethod(wl_wire.Connection.unpack_string)
+
+    c = FakeC()
+    tr._flist, tr._cinfo, tr._mgr, tr._seat = 10, 11, 12, 13
+    tr._origins = {20: (0, 0)}
+    tr._c = c
+    c.events = [
+        (10, 0, struct.pack("=I", 30)),
+        (30, 4, wl_wire.Connection.string("id-1")),
+    ]
+    tr._handle_events(c)
+    cid = tr._ext[30]["cosmic_id"]
+    c.events = [(30, 0, b"")]  # closed
+    tr._handle_events(c)
+    assert (cid, 0, b"") in c.sent and (30, 0, b"") in c.sent
+    assert 30 not in tr._ext and cid not in tr._cosmic_to_ext and "id-1" not in tr._cid_map
+    tr.stop()
+
+
+def test_uinput_release_all_no_deadlock_and_scroll_check_stop(monkeypatch):
+    dev = uinput.UInputDevice(init_delay=0)
+    dev._lock.acquire()
+    try:
+        dev.release_all()  # must return promptly instead of deadlocking
+    finally:
+        dev._lock.release()
+
+    stopped = []
+
+    def boom():
+        stopped.append(1)
+        raise RuntimeError("stopped")
+
+    dev._ptr_fd = 10
+    monkeypatch.setattr(uinput.os, "write", lambda fd, data: len(data))
+    with pytest.raises(RuntimeError, match="stopped"):
+        dev.scroll("down", 3, check_stop=boom)
+    assert stopped == [1]
 
