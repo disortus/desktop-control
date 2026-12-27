@@ -50,6 +50,7 @@ Known limits:
 from __future__ import annotations
 
 import ast
+import atexit
 import collections
 import io
 import json
@@ -576,6 +577,27 @@ class WaylandBackend(Backend):
         self._data_ctrl_ok: bool | None = None
         self._grim_ver: tuple[int, ...] | None = None
         self._wl_clip_ver: tuple[int, ...] | None = None
+        atexit.register(self._cleanup_helpers)
+
+    def _cleanup_helpers(self) -> None:
+        if self._cosmic_tracker is not None:
+            try:
+                self._cosmic_tracker.stop()
+            except Exception:
+                pass
+            self._cosmic_tracker = None
+        if self._idle is not None:
+            try:
+                self._idle.stop()
+            except Exception:
+                pass
+            self._idle = None
+        if self._uinput is not None:
+            try:
+                self._uinput.close()
+            except Exception:
+                pass
+            self._uinput = None
 
     # ---------------- process helpers ----------------
     @staticmethod
@@ -645,17 +667,24 @@ class WaylandBackend(Backend):
             self._data_ctrl_ok = data_control_supported()
         return self._data_ctrl_ok
 
-    def _tool_version(self, tool: str, *args: str) -> tuple[int, ...] | None:
+    def _tool_version(self, tool: str, *args: str) -> tuple[int, int, int] | None:
         if not self._has(tool):
             return None
         try:
-            out = self._run(tool, *args, timeout=3, check=False).decode(errors="replace")
+            raw = self._run(tool, *args, timeout=3, check=False)
         except BackendError:
             return None
+        if not raw:
+            try:
+                p = subprocess.run([tool, *args], capture_output=True, timeout=3)
+                raw = (getattr(p, "stdout", b"") or b"") + (getattr(p, "stderr", b"") or b"")
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        out = raw.decode(errors="replace")
         m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out)
         if not m:
             return None
-        return tuple(int(g) for g in m.groups() if g is not None)
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
 
     def _grim_supports_ext_capture(self) -> bool:
         if self._grim_ver is None:
@@ -667,13 +696,37 @@ class WaylandBackend(Backend):
             self._cosmic_tracker = wl_cosmic.CosmicTracker()
         return self._cosmic_tracker
 
+    @staticmethod
+    def _cosmic_xkb_path() -> Path:
+        cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        return Path(cfg) / "cosmic/com.system76.CosmicComp/v1/xkb_config"
+
+    def _cosmic_xkb_ok(self) -> bool:
+        xkb = self._cosmic_xkb_path()
+        if not xkb.exists():
+            return True
+        try:
+            raw = xkb.read_text(errors="replace").strip()
+            return bool(raw and "(" in raw and ")" in raw)
+        except OSError:
+            return False
+
+    def _cosmic_keys_pref(self) -> str:
+        return os.environ.get("DESKTOP_COSMIC_KEYS", "auto").strip().lower()
+
     def _use_uinput(self) -> bool:
+        return self.compositor == "cosmic" and os.access("/dev/uinput", os.W_OK) and not self._has("dotool")
+
+    def _use_uinput_keys(self) -> bool:
         if self.compositor != "cosmic":
             return False
-        pref = os.environ.get("DESKTOP_COSMIC_KEYS", "auto").strip().lower()
+        pref = self._cosmic_keys_pref()
         if pref in ("wtype", "dotool", "ydotool"):
             return False
-        return os.access("/dev/uinput", os.W_OK) and (pref == "uinput" or not self._has("dotool"))
+        return os.access("/dev/uinput", os.W_OK)
+
+    def _use_dotool_keys(self) -> bool:
+        return self.compositor == "cosmic" and self._cosmic_keys_pref() == "dotool" and self._has("dotool")
 
     def _uinput_dev(self) -> UInputDevice:
         if self._uinput is None:
@@ -683,6 +736,10 @@ class WaylandBackend(Backend):
     def _ensure_idle(self) -> WaylandIdle | None:
         if self.compositor != "cosmic":
             return None
+        if self._idle is not None and self._idle.closed:
+            # Allow one reconnect attempt after a transient compositor drop
+            self._idle = None
+            self._idle_ok = None if self._idle_ok is True else False
         if self._idle_ok is None:
             try:
                 self._idle = WaylandIdle()
@@ -690,9 +747,6 @@ class WaylandBackend(Backend):
             except (IdleUnsupported, OSError, Exception):
                 self._idle = None
                 self._idle_ok = False
-        if self._idle is not None and self._idle.closed:
-            self._idle = None
-            self._idle_ok = False
         return self._idle
 
     def _probe_monitors(self) -> list[dict]:
@@ -839,9 +893,10 @@ class WaylandBackend(Backend):
                 img = wl_capture.capture_region(left, top, width, height)
                 self._shot_method = "ext-copy-capture"
                 return img if img.size == (width, height) else img.resize((width, height), Image.LANCZOS)
-            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported, OSError):
+            except (wl_capture.CaptureError, wl_capture.CaptureUnsupported, OSError) as e:
                 if self._shot_method == "ext-copy-capture":
-                    raise
+                    self._shot_method = None
+                    raise BackendError(f"ext-image-copy-capture-v1: {e}")
                 skip = {"ext-copy-capture"}
         else:
             skip = set()
@@ -878,21 +933,28 @@ class WaylandBackend(Backend):
     def cursor_is_real(self) -> bool:
         """Does cursor() read the real pointer? KDE: kdotool. COSMIC: ext-image-copy-capture cursor session."""
         if self._cursor_real is None:
-            self._cursor_real = False
             if self.compositor == "cosmic":
-                if self._has_ext_capture():
+                if not self._has_ext_capture():
+                    self._cursor_real = False
+                else:
                     try:
                         if wl_capture.cursor_position() is not None:
                             self._cursor_real = True
-                    except (wl_capture.CaptureError, wl_capture.CaptureUnsupported):
+                        else:
+                            return False  # pointer temporarily outside outputs; retry later
+                    except wl_capture.CaptureUnsupported:
+                        self._cursor_real = False
+                    except wl_capture.CaptureError:
+                        return False  # transient error; retry later
+            else:
+                self._cursor_real = False
+                if self._has("kdotool"):
+                    try:
+                        self._real_cursor()
+                        self._cursor_real = True
+                    except (BackendError, ValueError):
                         pass
-            elif self._has("kdotool"):
-                try:
-                    self._real_cursor()
-                    self._cursor_real = True
-                except (BackendError, ValueError):
-                    pass
-        return self._cursor_real
+        return bool(self._cursor_real)
 
     @cursor_is_real.setter
     def cursor_is_real(self, value: bool) -> None:
@@ -1184,7 +1246,7 @@ class WaylandBackend(Backend):
                 n = 0
             elif self._vptr() is None and self._use_uinput():
                 try:
-                    self._uinput_dev().click(button, n)
+                    self._uinput_dev().click(button, n, check_stop=self.check_stop)
                 except UInputError as e:
                     raise BackendError(str(e))
                 n = 0
@@ -1266,7 +1328,7 @@ class WaylandBackend(Backend):
             return
         if self._use_uinput():
             try:
-                self._uinput_dev().scroll(direction, n)
+                self._uinput_dev().scroll(direction, n, check_stop=self.check_stop)
                 return
             except UInputError as e:
                 raise BackendError(str(e))
@@ -1281,22 +1343,27 @@ class WaylandBackend(Backend):
 
     def _use_wtype(self) -> bool:
         if self.compositor == "cosmic":
-            pref = os.environ.get("DESKTOP_COSMIC_KEYS", "auto").strip().lower()
+            pref = self._cosmic_keys_pref()
             if pref in ("uinput", "dotool", "ydotool"):
                 return False
+            if pref == "auto" and not self._cosmic_xkb_ok():
+                return False  # cosmic-comp#3185: malformed xkb_config sticks wtype keymap
             return self._has("wtype")
         return self.wlroots and self._has("wtype")
 
     def keys(self, combos: list[str]) -> None:
         wtype = self._use_wtype()
-        uinput = not wtype and self._use_uinput()
+        dotool_k = not wtype and self._use_dotool_keys()
+        uinput_k = not wtype and not dotool_k and self._use_uinput_keys()
         for i, combo in enumerate(combos):
             if i:
                 time.sleep(0.06)
             self.check_stop()
             if wtype:
                 self._run("wtype", *wtype_args(combo), *WTYPE_FLUSH, timeout=10)
-            elif uinput:
+            elif dotool_k:
+                self._dotool("key " + " ".join(f"k:{c}" for c in keycodes(combo)))
+            elif uinput_k:
                 try:
                     self._uinput_dev().key_combo(keycodes(combo))
                 except UInputError as e:
@@ -1327,7 +1394,20 @@ class WaylandBackend(Backend):
                     self._wtype_release(p)
                 self._wtype_holder = None
             return
-        if self._use_uinput():
+        if self._use_dotool_keys():
+            codes = keycodes(combo)
+            self._down = tuple(codes)
+            try:
+                self._dotool("keydown " + " ".join(f"k:{c}" for c in codes))
+                wait()
+            finally:
+                self._down = ()
+                try:
+                    self._dotool("keyup " + " ".join(f"k:{c}" for c in reversed(codes)))
+                except BackendError:
+                    pass
+            return
+        if self._use_uinput_keys():
             codes = keycodes(combo)
             self._down = tuple(codes)
             try:
@@ -1386,16 +1466,16 @@ class WaylandBackend(Backend):
     def _paste_plan(self, plan: list[tuple[str, str]], combo: str) -> None:
         """Run a text_plan through the clipboard: each text chunk is copied and pasted with combo,
         the other steps are keys. On COSMIC prefers native ext-data-control (no wl-copy 2.2.1 focus
-        flash, always marks SECRET_HINT)."""
+        flash, always marks SECRET_HINT) and keeps the helper alive until _clip_restore checks owns()."""
         sel = ["--primary"] if combo == "shift+Insert" else []
         saved = self._clip_get(sel) if any(k == "text" for k, _ in plan) else None
-        data = None
+        data: bytes | None = None
+        last_owner: WlClipOwner | None = None
         use_native = not sel and self._has_data_control()
         try:
             for kind, chunk in plan:
                 if kind == "text":
-                    data = chunk.encode()
-                    owner = None
+                    owner: WlClipOwner | None = None
                     if use_native:
                         try:
                             owner = WlClipOwner({"text/plain;charset=utf-8": chunk, "UTF8_STRING": chunk,
@@ -1403,21 +1483,34 @@ class WaylandBackend(Backend):
                         except ClipOwnerError:
                             owner = None
                     if owner is not None:
-                        try:
-                            self.keys([combo])
-                            self.wait_after_paste(0.6)
-                        finally:
-                            owner.release()
+                        if last_owner is not None:
+                            last_owner.release()
+                        last_owner = owner
+                        data = chunk.encode()
+                        if not owner.owns():
+                            raise BackendError("something else took the clipboard over: nothing pasted")
+                        self.keys([combo])
+                        self.wait_after_paste(0.6)
                     else:
-                        self._clip_set(data, sel + self._sensitive())
+                        if last_owner is not None:
+                            last_owner.release()
+                            last_owner = None
+                        encoded = chunk.encode()
+                        self._clip_set(encoded, sel + self._sensitive())
+                        data = encoded
                         time.sleep(0.05)
                         self.keys([combo])
                         self.wait_after_paste(0.6)
                 else:
                     self.keys([{"newline": "shift+Return", "tab": "Tab", "return": "Return"}[kind]])
         finally:
-            if data is not None:
-                self._clip_restore(data, saved, sel)
+            try:
+                if data is not None:
+                    ours = last_owner.owns if last_owner is not None else None
+                    self._clip_restore(data, saved, sel, ours=ours)
+            finally:
+                if last_owner is not None:
+                    last_owner.release()
 
     def paste_html(self, html: str, text: str, confirm=None) -> str:
         """Through the data-control helper the clipboard offers HTML and plain text at once. Without it
@@ -1482,8 +1575,9 @@ class WaylandBackend(Backend):
         if self._has_data_control():
             try:
                 return data_control_read(mime)
-            except Exception:
-                pass
+            except Exception as e:
+                if type(e).__name__ == "Refused":
+                    raise BackendError(str(e))
         return self._run("wl-paste", "--no-newline", "--type", mime, timeout=3)
 
     def clip_write(self, text: str) -> None:
@@ -1517,13 +1611,34 @@ class WaylandBackend(Backend):
             saved, self.clip_note = None, SECRET_GONE
         try:
             kind = ["--type", mime] if mime else []
-            if ours() if ours else self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data:
-                if saved:
-                    self._clip_set(saved[1], sel, saved[0])
-                else:
-                    self._run("wl-copy", "--clear", *sel, timeout=3)
-                    if secret:
-                        self.clip_note = SECRET_CLEARED
+            if ours():
+                still_ours = True
+            else:
+                still_ours = False
+        except Exception:
+            still_ours = False
+        if not ours:
+            try:
+                still_ours = self._run("wl-paste", "--no-newline", *kind, *sel, timeout=2, check=False) == data
+            except BackendError:
+                still_ours = False
+        if not still_ours:
+            return
+        try:
+            if saved:
+                self._clip_set(saved[1], sel, saved[0])
+            else:
+                if not sel and self._has_data_control():
+                    try:
+                        data_control_clear()
+                        if secret:
+                            self.clip_note = SECRET_CLEARED
+                        return
+                    except Exception:
+                        pass
+                self._run("wl-copy", "--clear", *sel, timeout=3)
+                if secret:
+                    self.clip_note = SECRET_CLEARED
         except BackendError:
             pass
 
@@ -1542,6 +1657,17 @@ class WaylandBackend(Backend):
     def _clip_get(self, sel: list[str]) -> tuple[str, bytes] | None:
         """(type, data) to restore later, (SECRET_HINT, b"") without reading anything when a
         password manager marked the content as secret, None when there is nothing to restore."""
+        if not sel and self._has_data_control():
+            try:
+                types = data_control_list_types()
+                if SECRET_HINT in types:
+                    return SECRET_HINT, b""
+                for t in ("image/png", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html"):
+                    if t in types:
+                        return t, data_control_read(t)
+                return None
+            except Exception:
+                pass
         try:
             types = self._run("wl-paste", "--list-types", *sel, timeout=2, check=False).decode().split()
         except BackendError:
@@ -1818,10 +1944,8 @@ class WaylandBackend(Backend):
 
     def window_maximized(self, window: dict) -> bool | None:
         if self.compositor == "cosmic" and self._has_cosmic_windows():
-            if isinstance(window.get("maximized"), bool):
-                return window["maximized"]
             try:
-                cur = next((w for w in wl_cosmic.windows() if w["id"] == str(window["id"])), None)
+                cur = next((w for w in self._cosmic_tracker_obj().windows() if w["id"] == str(window["id"])), None)
                 return cur.get("maximized") if cur else None
             except (wl_cosmic.CosmicError, wl_cosmic.CosmicUnsupported):
                 return None
@@ -2178,23 +2302,24 @@ class WaylandBackend(Backend):
                 f"pasted through {clip_src}, the clipboard is restored" if clip else
                 f"also typed by wtype: Chromium mangles it, install wl-clipboard ({INSTALL['wl-clipboard']})")))
             if self.compositor == "cosmic":
-                xkb = Path.home() / ".config/cosmic/com.system76.CosmicComp/v1/xkb_config"
-                if xkb.exists():
-                    try:
-                        raw_xkb = xkb.read_text(errors="replace").strip()
-                        if not raw_xkb or "(" not in raw_xkb or ")" not in raw_xkb:
-                            rows.append(("xkb_config", False, f"{xkb} looks empty or malformed (cosmic-comp#3185: wtype keymap may stick)"))
-                    except OSError:
-                        rows.append(("xkb_config", None, f"cannot read {xkb}"))
-        elif self._use_uinput():
+                xkb = self._cosmic_xkb_path()
+                if xkb.exists() and not self._cosmic_xkb_ok():
+                    rows.append(("xkb_config", False, f"{xkb} looks empty or malformed (cosmic-comp#3185: wtype skipped)"))
+        elif self._use_dotool_keys():
+            rows.append(("keyboard", True, "dotool (DESKTOP_COSMIC_KEYS=dotool)"))
+            rows.append(("text input", self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste")),
+                         "native ext-data-control-v1 + dotool paste" if self._has_data_control() else "wl-copy + dotool paste"))
+        elif self._use_uinput_keys():
             native_dc = self._has_data_control()
-            clip = native_dc or (self._has("wl-copy") and self._has("wl-paste"))
+            has_wl = self._has("wl-copy") and self._has("wl-paste")
             rows.append(("keyboard", True, "direct /dev/uinput (US layout key codes)"))
-            if native_dc:
+            if native_dc and has_wl:
                 rows.append(("text input", True, "native ext-data-control-v1 (no focus flash, marks SECRET_HINT) + /dev/uinput paste"))
+            elif native_dc:
+                rows.append(("text input", None, "native ext-data-control-v1 pastes text, but wl-copy is needed to restore a previous clipboard"))
             else:
-                rows.append(("text input", clip, "wl-copy + paste keys through /dev/uinput, the clipboard is restored"
-                             if clip else f"no wl-clipboard: {INSTALL['wl-clipboard']}"))
+                rows.append(("text input", has_wl, "wl-copy + paste keys through /dev/uinput, the clipboard is restored"
+                             if has_wl else f"no wl-clipboard: {INSTALL['wl-clipboard']}"))
         else:
             clip = self._has_data_control() or (self._has("wl-copy") and self._has("wl-paste"))
             rows.append(("keyboard", ydo_full, "ydotool (US layout key codes)" if ydo_full else
@@ -2209,6 +2334,9 @@ class WaylandBackend(Backend):
             if self.wlroots:
                 rows.append(("wtype", False, f"better for wlroots: {INSTALL['wtype']}"))
         if self.compositor == "cosmic":
+            pref = self._cosmic_keys_pref()
+            if pref not in ("auto", "wtype", "uinput", "dotool", "ydotool"):
+                rows.append(("DESKTOP_COSMIC_KEYS", None, f"unknown value {pref!r}, treated as 'auto' (valid: auto, wtype, uinput, dotool, ydotool)"))
             if self._has("grim") and not self._grim_supports_ext_capture():
                 gv = ".".join(str(x) for x in self._grim_ver or ()) or "unknown"
                 rows.append(("grim", None, f"version {gv} < 1.5.0 lacks ext-image-copy-capture-v1 on COSMIC (native capture is used instead)"))
@@ -2221,12 +2349,13 @@ class WaylandBackend(Backend):
                     if self._has_data_control():
                         note += " (native ext-data-control-v1 is used instead)"
                     rows.append(("wl-clipboard", None, note))
-            if env.get("DESKTOP_CURSOR", "").strip().lower() not in ("", "0", "false", "no", "off"):
+            if env.get("DESKTOP_CURSOR", "").strip().lower() in ("1", "true", "yes", "on"):
                 try:
                     p = subprocess.run([SYS_PY, "-I", "-c", "import gi; gi.require_version('GtkLayerShell', '0.1')"],
                                        capture_output=True, timeout=5)
                     if p.returncode != 0:
-                        rows.append(("cursor overlay", False, "missing gir1.2-gtklayershell-0.1 for DESKTOP_CURSOR=1"))
+                        rows.append(("cursor overlay", False,
+                                     "missing python3-gi-cairo / gir1.2-gtk-3.0 / gir1.2-gtklayershell-0.1 for DESKTOP_CURSOR=1"))
                 except (OSError, subprocess.TimeoutExpired):
                     pass
         src = ("ext-image-copy-capture cursor session" if self.compositor == "cosmic"

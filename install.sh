@@ -31,7 +31,7 @@ if [ "$OS" = Linux ]; then
 
   if [ "$session" = wayland ]; then
     tools=(wl-copy wl-paste gtk-launch xdg-open)
-    if [[ "${XDG_CURRENT_DESKTOP:-}" != *COSMIC* ]] || [ ! -w /dev/uinput ]; then
+    if [[ "${XDG_CURRENT_DESKTOP:-}" != *[Cc][Oo][Ss][Mm][Ii][Cc]* ]] || [ ! -w /dev/uinput ]; then
       command -v ydotool >/dev/null || command -v wtype >/dev/null || tools+=(ydotool)
     fi
   else
@@ -45,8 +45,13 @@ if [ "$OS" = Linux ]; then
   if [ ${#missing[@]} -gt 0 ]; then
     echo "Missing: ${missing[*]}"
     echo "Install the system packages for your distro, then re-run:"
-    if [ "$session" = wayland ] && [[ "${XDG_CURRENT_DESKTOP:-}" == *COSMIC* ]]; then
-      echo "  Pop!_OS/COSMIC: sudo apt install wl-clipboard python3-pyatspi at-spi2-core libgtk-3-bin python3-venv   # optional: wtype gir1.2-gtklayershell-0.1"
+    if [ "$session" = wayland ] && [[ "${XDG_CURRENT_DESKTOP:-}" == *[Cc][Oo][Ss][Mm][Ii][Cc]* ]]; then
+      echo "  Pop!_OS/COSMIC: sudo apt install wl-clipboard python3-pyatspi at-spi2-core libgtk-3-bin python3-venv"
+      echo "  Optional (DESKTOP_CURSOR=1): sudo apt install python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1"
+      echo "  Optional (keyboard): sudo apt install wtype"
+      if [ ! -w /dev/uinput ]; then
+        echo "  /dev/uinput is not writable: sudo usermod -aG input \$USER && sudo modprobe uinput (then log in again)"
+      fi
       echo "  Note: Ubuntu/Pop!_OS 24.04 grim (1.4) and wl-clipboard (2.2) lack ext-capture/ext-data-control; built-in Wayland clients cover both."
       echo "  Note: apt ydotool on 24.04 is legacy 0.1.8 (no ydotoold); direct /dev/uinput or dotool is used instead."
       echo "  Stop/unlock hotkeys: COSMIC Settings -> Keyboard -> Custom Shortcuts ->"
