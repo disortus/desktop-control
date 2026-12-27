@@ -584,8 +584,9 @@ def main() -> None:
             return bus.call_sync("org.kde.KWin", path, iface, method, args, None, 0, 2000, None)
         code = (f"const mark = w => {{ if (w.pid === {os.getpid()}) w.excludeFromCapture = true; }};\n"
                 "workspace.windowList().forEach(mark);\nworkspace.windowAdded.connect(mark);\n")
-        path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"{KWIN_SCRIPT}-{os.getpid()}.js")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix=f"{KWIN_SCRIPT}-", suffix=".js", dir=os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(code)
         kwin[0] = (call, path)

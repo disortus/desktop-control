@@ -20,6 +20,7 @@ per-pixel loops.
 from __future__ import annotations
 
 import functools
+import threading
 import time
 import weakref
 from dataclasses import dataclass, replace
@@ -83,6 +84,7 @@ class Result:
 
 
 _last_small: tuple = (None, None)  # (weakref to the last full frame, its small copy)
+_last_small_lock = threading.Lock()
 
 
 def factors(size: tuple[int, int]) -> tuple[int, int]:
@@ -94,14 +96,16 @@ def small(img: Image.Image) -> Image.Image:
     """A ~480x270 grayscale copy (box-averaged, so a small change still shows). The same frame
     object twice in a row (a before-frame reused) is reduced once."""
     global _last_small
-    ref, cached = _last_small
-    if ref is not None and ref() is img:
-        return cached
+    with _last_small_lock:
+        ref, cached = _last_small
+        if ref is not None and ref() is img:
+            return cached
     fx, fy = factors(img.size)
     r = img.reduce((fx, fy)) if (fx, fy) != (1, 1) else img
     r = r if r.mode == "L" else r.convert("L")
     try:
-        _last_small = (weakref.ref(img), r)
+        with _last_small_lock:
+            _last_small = (weakref.ref(img), r)
     except TypeError:
         pass
     return r

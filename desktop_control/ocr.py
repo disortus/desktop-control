@@ -63,6 +63,7 @@ def _get():
 
 
 _cache: dict[bytes, list[dict]] = {}
+_cache_lock = threading.Lock()
 
 
 def read(img: Image.Image) -> list[dict]:
@@ -76,21 +77,24 @@ def read(img: Image.Image) -> list[dict]:
     arr = np.ascontiguousarray(np.asarray(rgb))
     key = hashlib.md5(memoryview(arr)).digest() + bytes(str(rgb.size), "ascii")
     floor = min_score()
-    if key in _cache:
-        return [dict(b) for b in _cache[key] if b["score"] >= floor]
+    with _cache_lock:
+        if key in _cache:
+            return [dict(b) for b in _cache[key] if b["score"] >= floor]
     r = _get()(arr)
     out = []
     if r.txts is None:
-        _cache[key] = out
+        with _cache_lock:
+            _cache[key] = out
         return out
     for txt, score, box in zip(r.txts, r.scores, r.boxes):
         xs, ys = [p[0] for p in box], [p[1] for p in box]
         out.append({"text": txt, "score": float(score), "x": int(min(xs)), "y": int(min(ys)),
                     "w": int(max(xs) - min(xs)), "h": int(max(ys) - min(ys))})
     out.sort(key=lambda b: (round(b["y"] / 12), b["x"]))
-    if len(_cache) >= 4:
-        _cache.pop(next(iter(_cache)))
-    _cache[key] = out
+    with _cache_lock:
+        if len(_cache) >= 4:
+            _cache.pop(next(iter(_cache)))
+        _cache[key] = out
     return [dict(b) for b in out if b["score"] >= floor]
 
 

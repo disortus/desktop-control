@@ -688,7 +688,7 @@ def before(kind: str = "click", window: str = "", point: tuple[int, int] | None 
     try:
         t0 = _settle_clock()
         first = grab_view()
-        if not _state["batch"]:
+        if not _state["batch"] and cheap_frames():
             _settle_sleep(max(0.0, NOISE_GAP - (_settle_clock() - t0)))
             _state["noise"] = first
             first = grab_view()
