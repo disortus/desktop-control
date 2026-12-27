@@ -1,10 +1,66 @@
 """App classification shared by all backends."""
 from __future__ import annotations
 
+import os
 import re
 import shlex
 
 from .desktop_entry import desktop_program
+
+TERMINALS = (
+    "gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
+    "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color",
+    "cosmicterm", "cosmic-term", "com.system76.cosmicterm",
+)
+LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")  # no ctrl+shift+v: paste PRIMARY with shift+Insert
+_SUFFIX = re.compile(r"-(stable|beta|unstable|dev|browser|bin)$")
+
+
+def paste_combo_for(app: str) -> str | None:
+    """Paste shortcut for a terminal app name/id (case-insensitive), else None."""
+    low = (app or "").casefold()
+    if any(t in low for t in LEGACY_TERMINALS):
+        return "shift+Insert"
+    if any(t in low for t in TERMINALS) or low.endswith(("ptyxis", "console")):
+        return "ctrl+shift+v"
+    return None
+
+
+def list_procs() -> list[tuple[str, str]]:
+    """(comm, argv[0]) of running processes on Linux from /proc; [] on failure or other OS."""
+    out: list[tuple[str, str]] = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/comm", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                raw = f.read()
+            argv0 = raw.split(b"\0", 1)[0].decode("utf-8", errors="replace") if raw else ""
+        except OSError:
+            continue
+        out.append((comm, argv0))
+    return out
+
+
+def chromium_running(program: str, procs: list[tuple[str, str]]) -> bool:
+    """Is this Chromium-like program already running? Wrappers name the real binary differently
+    (google-chrome-stable -> chrome, brave-browser -> brave), so compare the stripped names."""
+    base = os.path.basename(program).lower()
+    names = {base}
+    while _SUFFIX.search(base):
+        base = _SUFFIX.sub("", base)
+        names.add(base)
+    if base.startswith("google-"):
+        names.add(base[len("google-"):])
+    names.discard("")
+    return any(comm.lower()[:15] in {n[:15] for n in names} or os.path.basename(a0).lower() in names
+               for comm, a0 in procs)
 
 # Program basenames / ids of Chromium and Electron apps: they expose web content to the
 # accessibility API only when started with --force-renderer-accessibility. Matched only as a

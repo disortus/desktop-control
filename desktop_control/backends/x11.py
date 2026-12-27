@@ -29,7 +29,8 @@ from PIL import Image
 
 from .. import clipboard, desktop_entry
 from ..a11y import sanitize
-from ..apps import is_chromium_like
+from ..apps import LEGACY_TERMINALS, TERMINALS, chromium_running, is_chromium_like
+from ..apps import list_procs as _procs
 from ..atspi_client import call as atspi_call
 from ..atspi_client import sys_py
 from ..clip_owner import INSTALL as CLIP_OWNER_INSTALL
@@ -38,9 +39,6 @@ from ..keys import NAMED, PUNCT_NAMES, split
 from . import xlib
 from .base import SECRET_CLEARED, SECRET_GONE, SECRET_HINT, Backend, BackendError, terminal_line
 
-TERMINALS = ("gnome-terminal", "terminal", "kitty", "alacritty", "konsole", "tilix", "terminator",
-             "wezterm", "ptyxis", "ghostty", "tabby", "guake", "yakuake", "foot", "st-256color")
-LEGACY_TERMINALS = ("xterm", "urxvt", "rxvt")  # no ctrl+shift+v: paste PRIMARY with shift+Insert
 X_KEYS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "super": "super"}
 BUTTONS = {"left": 1, "middle": 2, "right": 3}
 SCROLL = {"up": 4, "down": 5, "left": 6, "right": 7}
@@ -181,37 +179,6 @@ def spawn(*cmd: str) -> None:
     shell, with accessibility switched on in its environment (gtk-launch passes it through)."""
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True, env={**os.environ, **A11Y_ENV})
-
-
-def _procs() -> list[tuple[str, str]]:
-    """(comm, argv[0]) of every process we can see."""
-    out = []
-    for d in Path("/proc").glob("[0-9]*"):
-        try:
-            comm = (d / "comm").read_text().strip()
-            argv0 = (d / "cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
-        except OSError:
-            continue
-        out.append((comm, argv0))
-    return out
-
-
-_SUFFIX = re.compile(r"-(stable|beta|unstable|dev|browser|bin)$")
-
-
-def chromium_running(program: str, procs: list[tuple[str, str]]) -> bool:
-    """Is this Chromium-like program already running? Wrappers name the real binary differently
-    (google-chrome-stable -> chrome, brave-browser -> brave), so compare the stripped names."""
-    base = os.path.basename(program).lower()
-    names = {base}
-    while _SUFFIX.search(base):
-        base = _SUFFIX.sub("", base)
-        names.add(base)
-    if base.startswith("google-"):
-        names.add(base[len("google-"):])
-    names.discard("")
-    return any(comm.lower()[:15] in {n[:15] for n in names} or os.path.basename(a0).lower() in names
-               for comm, a0 in procs)
 
 
 RESTART_NOTE = (". The browser was already running: the new window opened in the old process, and the web page"
