@@ -52,7 +52,7 @@ REQ_ENV = {"env": os.environ}
 # Words that mark a secret field (GTK 4 heuristic). Short ones only as whole words: "PIN" is not in
 # "Spinning" or "Shipping". Plain "код" and "ключ" are left out on purpose: they would
 # hit "почтовый код" and "ключевые слова". "Секретарь" is a job, not a secret.
-SECRET = re.compile(r"password|passwd|парол|\bpin\b|\bпин(?:-?код)?\b|passphrase|token|токен|secret(?!ar)|секрет(?!ар)|api[_ -]?key"
+SECRET = re.compile(r"password|passwd|парол|\bpin\b|\bпин(?:-?код\w*)?\b|passphrase|token|токен|secret(?!ar)|секрет(?!ар)|api[_ -]?key"
                     r"|\botp\b|\btotp\b|\b2fa\b|\bcvv\b|\bcvc\b|одноразов|код подтверждения", re.IGNORECASE)
 STATES = [
     ("focused", pyatspi.STATE_FOCUSED), ("checked", pyatspi.STATE_CHECKED),
@@ -133,16 +133,23 @@ class AmbiguousWindow(Exception):
     """Multiple AT-SPI windows matched the same title when pid was unknown."""
 
 
+_GENERIC_APP_TOKENS = frozenset({
+    "com", "org", "net", "io", "app", "dev", "me", "co", "de", "ru",
+    "gnome", "kde", "system76", "freedesktop", "gtk", "qt", "mozilla", "google",
+})
+
+
 def _norm_app_parts(name):
     raw = (name or "").strip().casefold()
     if not raw:
         return set()
-    parts = raw.split(".")
     out = {raw, re.sub(r"[-_\s]+", "", raw)}
-    for p in parts:
-        out.add(p)
-        out.add(re.sub(r"[-_\s]+", "", p))
-    return out - {""}
+    if "." in raw:
+        last = raw.rsplit(".", 1)[-1]
+        for cand in (last, re.sub(r"[-_\s]+", "", last)):
+            if cand and cand not in _GENERIC_APP_TOKENS:
+                out.add(cand)
+    return {x for x in out if x and x not in _GENERIC_APP_TOKENS}
 
 
 def frame(pid, title):

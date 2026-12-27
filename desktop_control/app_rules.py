@@ -57,11 +57,6 @@ def read_list(value: str) -> frozenset[str]:
         if s:
             out.add(s)
             out.add(_norm_token(s))
-            if "." in s:  # reverse-DNS deny entry (e.g. com.system76.CosmicFiles) also matches cosmic-files
-                last = s.rsplit(".", 1)[-1]
-                if len(last) >= 2:
-                    out.add(last)
-                    out.add(_norm_token(last))
     return frozenset(out - {""})
 
 
@@ -129,15 +124,14 @@ class AppRules:
     @staticmethod
     def _clip_segment(a: tuple[int, int], b: tuple[int, int],
                       box: tuple[int, int, int, int]) -> tuple[float, float] | None:
-        """Liang-Barsky clip of segment a->b against half-open box [x0, x1) x [y0, y1)."""
+        """Liang-Barsky clip of segment a->b against continuous box [x0, x1] x [y0, y1]
+        (adjacent tiles [0, 960) and [960, 1920) meet seamlessly without a 1 px phantom gap)."""
         x0, y0, x1, y1 = box
         if x1 <= x0 or y1 <= y0:
             return None
-        # Pixel centres live on [x0, x1-1] x [y0, y1-1] for discrete endpoints; use [x0, x1 - eps]
-        # via exact integer-friendly slab bounds with exclusive upper edge.
         dx, dy = b[0] - a[0], b[1] - a[1]
         t0, t1 = 0.0, 1.0
-        for p, q in ((-dx, a[0] - x0), (dx, (x1 - 1) - a[0]), (-dy, a[1] - y0), (dy, (y1 - 1) - a[1])):
+        for p, q in ((-dx, a[0] - x0), (dx, x1 - a[0]), (-dy, a[1] - y0), (dy, y1 - a[1])):
             if p == 0:
                 if q < 0:
                     return None
@@ -160,22 +154,21 @@ class AppRules:
         if not self.on:
             return
         wins, known = self.scene()
-        intervals: list[tuple[float, float, int]] = []
         cuts: set[float] = {0.0, 1.0}
-        for idx, (box, _app) in enumerate(wins):
+        for box, _app in wins:
             seg = self._clip_segment(a, b, box)
             if seg is not None:
-                t0, t1 = seg
-                intervals.append((t0, t1, idx))
-                cuts.add(t0)
-                cuts.add(t1)
+                cuts.add(seg[0])
+                cuts.add(seg[1])
         pts = sorted(cuts)
         samples: list[float] = list(pts)
         for p0, p1 in zip(pts, pts[1:]):
             if p1 - p0 > 1e-12:
                 samples.append((p0 + p1) * 0.5)
+        dx, dy = b[0] - a[0], b[1] - a[1]
         for t in samples:
-            here = [wins[idx][1] for t0, t1, idx in intervals if t0 - 1e-12 <= t <= t1 + 1e-12]
+            px, py = a[0] + dx * t, a[1] + dy * t
+            here = [app for (x0, y0, x1, y1), app in wins if x0 <= px < x1 and y0 <= py < y1]
             for app in here[-1:] if known else here:
                 if not self.allowed(app):
                     raise self.refusal(app)
@@ -233,13 +226,13 @@ class AppRules:
         else:
             i = next(iter(desktop_entry.find_ids(app)), None) if linux else None
             names = {i} if i else said - ({app} if re.search(r"\s.*[./\\]", app) else set())  # not from the arguments
-            if linux and argv:
-                for eid in desktop_entry.find_ids_by_exec(os.path.basename(argv[0])):
-                    names.add(eid)
+            # Exec-based matches tighten DENY checks (e.g. launch("cosmic-files") vs com.system76.CosmicFiles)
+            # without ever expanding ALLOW (preventing launch("python3") via an allowed Python .desktop entry).
+            deny_extra = set(desktop_entry.find_ids_by_exec(os.path.basename(argv[0]))) if (linux and argv) else set()
         if i and linux:
             names.add(os.path.basename(desktop_entry.desktop_program(desktop_entry.exec_for(i) or [])))
         names.discard("")
-        for n in names | said:
+        for n in names | said | (deny_extra if not is_target else set()):
             if app_names(n) & self.deny:
                 raise self.refusal(n)
         low = app.strip().casefold()
