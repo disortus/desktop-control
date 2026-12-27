@@ -51,6 +51,11 @@ class WlClipOwner(ClipOwner):
             return False
 
 
+MAX_WRITERS = 16
+WRITE_TIMEOUT = 2.0
+_writer_sem = threading.Semaphore(MAX_WRITERS)
+
+
 class Client(Connection):
     def __init__(self, offers: dict[str, bytes]):
         self.offers = offers
@@ -62,8 +67,10 @@ class Client(Connection):
     def event(self, obj: int, opcode: int, args: bytes) -> None:
         if obj == self.source:
             if opcode == 0:  # send(type, fd)
+                if not self.fds or len(args) < 4:
+                    return
                 n = struct.unpack_from("=I", args)[0]
-                self._serve(args[4:4 + n - 1].decode(errors="replace"), self.fds.pop(0))
+                self._serve(args[4:4 + max(n - 1, 0)].decode(errors="replace"), self.fds.pop(0))
             elif opcode == 1:  # cancelled: someone else owns the clipboard now
                 self.lost = True
         elif obj == self.device:
@@ -71,17 +78,42 @@ class Client(Connection):
                 self.lost = True
 
     def _serve(self, mime: str, fd: int) -> None:
-        """Each reader gets its own thread: a slow or stuck one must not hold up the others."""
+        """Each reader gets its own bounded thread with write timeout so a hung reader
+        cannot stall the helper or freeze clients like cosmic-files (#2136)."""
+        if not _writer_sem.acquire(blocking=False):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return
+
         def write():
             try:
-                os.set_blocking(fd, True)
+                os.set_blocking(fd, False)
                 left = memoryview(self.offers.get(mime, b""))
+                deadline = time.monotonic() + WRITE_TIMEOUT
                 while left:
-                    left = left[os.write(fd, left):]
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    _, writable, _ = select.select([], [fd], [], rem)
+                    if not writable:
+                        break
+                    try:
+                        wrote = os.write(fd, left)
+                    except BlockingIOError:
+                        continue
+                    if wrote <= 0:
+                        break
+                    left = left[wrote:]
             except OSError:
                 pass  # it closed the pipe early
             finally:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                _writer_sem.release()
         t = threading.Thread(target=write, daemon=True)
         t.start()
         self.writers.append(t)
@@ -102,6 +134,120 @@ class Client(Connection):
         self.roundtrip()
         if self.lost:
             raise Refused("another program took the clipboard")
+
+
+# ---------------- native ext-data-control / wlr-data-control read & clear ----------------
+
+class _DataReader(Connection):
+    """Short-lived data-control client for list_types / read / clear (no wl-paste subprocess)."""
+
+    def __init__(self, primary: bool = False, timeout: float = 2.0):
+        self.primary = primary
+        self.device = 0
+        self.offers: dict[int, list[str]] = {}
+        self.sel_offer: int | None = None
+        self.got_sel = False
+        super().__init__(timeout)
+
+    def event(self, obj: int, opcode: int, args: bytes) -> None:
+        if obj == self.device:
+            if opcode == 0 and len(args) >= 4:  # data_offer(new_id)
+                oid = struct.unpack_from("=I", args, 0)[0]
+                self.offers[oid] = []
+            elif opcode == (3 if self.primary else 1):  # primary_selection / selection
+                self.sel_offer = struct.unpack_from("=I", args, 0)[0] if len(args) >= 4 else 0
+                self.got_sel = True
+        elif obj in self.offers and opcode == 0 and len(args) >= 4:  # offer(mime_type)
+            mime, _ = self.unpack_string(args, 0)
+            self.offers[obj].append(mime)
+
+    def _bind_device(self) -> int:
+        manager = next((m for m in MANAGERS if m in self.globals), None)
+        if manager is None:
+            raise Refused(UNSUPPORTED)
+        if "wl_seat" not in self.globals:
+            raise Refused("the compositor has no seat")
+        seat, _ = self.bind_version("wl_seat", 1)
+        man, _ = self.bind_version(manager, 2 if manager == MANAGERS[1] else 1)
+        self.device = self.new_id()
+        self.send(man, 1, struct.pack("=II", self.device, seat))  # get_data_device
+        self.roundtrip()
+        # A second roundtrip ensures any offer mime events queued right after data_offer arrived.
+        self.roundtrip()
+        return self.sel_offer or 0
+
+
+def data_control_supported(timeout: float = 1.5) -> bool:
+    """True when the compositor exposes ext_data_control_manager_v1 or zwlr_data_control_manager_v1."""
+    try:
+        c = Connection(timeout)
+    except (Refused, OSError):
+        return False
+    try:
+        return any(m in c.globals for m in MANAGERS) and "wl_seat" in c.globals
+    finally:
+        c.close()
+
+
+def data_control_list_types(primary: bool = False, timeout: float = 2.0) -> list[str]:
+    """List MIME types offered by the current Wayland selection (or primary selection)."""
+    c = _DataReader(primary=primary, timeout=timeout)
+    try:
+        offer = c._bind_device()
+        return list(c.offers.get(offer, ())) if offer else []
+    finally:
+        c.close()
+
+
+def data_control_read(mime: str, primary: bool = False, timeout: float = 2.0) -> bytes:
+    """Read raw bytes of `mime` from the current Wayland selection."""
+    c = _DataReader(primary=primary, timeout=timeout)
+    try:
+        offer = c._bind_device()
+        if not offer or mime not in c.offers.get(offer, ()):
+            raise Refused(f"selection has no type {mime!r}")
+        r_fd, w_fd = os.pipe()
+        try:
+            c.send(offer, 0, c.string(mime), fds=[w_fd])  # receive(mime_type, fd)
+            os.close(w_fd)
+            w_fd = -1
+            c.send(1, 0, struct.pack("=I", c.new_id()))  # flush request to compositor
+            os.set_blocking(r_fd, False)
+            chunks: list[bytes] = []
+            deadline = time.monotonic() + timeout
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("timed out reading Wayland clipboard")
+                readable, _, _ = select.select([r_fd], [], [], rem)
+                if not readable:
+                    raise TimeoutError("timed out reading Wayland clipboard")
+                try:
+                    data = os.read(r_fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
+    finally:
+        c.close()
+
+
+def data_control_clear(primary: bool = False, timeout: float = 2.0) -> None:
+    """Clear the current Wayland selection (or primary selection)."""
+    c = _DataReader(primary=primary, timeout=timeout)
+    try:
+        c._bind_device()
+        op = 2 if primary else 0  # set_primary_selection / set_selection
+        c.send(c.device, op, struct.pack("=I", 0))
+        c.roundtrip()
+    finally:
+        c.close()
 
 
 def serve() -> None:

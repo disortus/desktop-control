@@ -5,8 +5,10 @@ Shared by the clipboard helper (wl_clip_owner.py) and the virtual mouse (wl_poin
 from __future__ import annotations
 
 import os
+import select
 import socket
 import struct
+from typing import Sequence
 
 
 class Refused(Exception):
@@ -20,18 +22,24 @@ class Connection:
         self.buf, self.fds = b"", []
         self.next_id = 2          # 1 is wl_display
         self.globals: dict[str, int] = {}
+        self.global_list: list[tuple[str, int, int]] = []  # (interface, global_name, version)
         self.callbacks: set[int] = set()
         self.synced = 0           # the last sync callback that came back
         path = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+        if not os.path.isabs(path):
+            rt = os.environ.get("XDG_RUNTIME_DIR", "")
+            if not rt:
+                raise Refused("XDG_RUNTIME_DIR is not set")
+            path = os.path.join(rt, path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         try:
-            self.sock.connect(os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), path))
+            self.sock.connect(path)
             self.registry = self.new_id()
             self.send(1, 1, struct.pack("=I", self.registry))
             self.roundtrip()
         except BaseException:
-            self.sock.close()
+            self.close()
             raise
 
     # ---- sending ----
@@ -40,8 +48,19 @@ class Connection:
         b = s.encode() + b"\0"
         return struct.pack("=I", len(b)) + b + b"\0" * (-len(b) % 4)
 
-    def send(self, obj: int, opcode: int, args: bytes = b"") -> None:
-        self.sock.sendall(struct.pack("=II", obj, (8 + len(args)) << 16 | opcode) + args)
+    @staticmethod
+    def unpack_string(args: bytes, offset: int = 0) -> tuple[str, int]:
+        n = struct.unpack_from("=I", args, offset)[0]
+        end = offset + 4 + max(n - 1, 0)
+        return args[offset + 4:end].decode(errors="replace"), offset + 4 + ((n + 3) & ~3)
+
+    def send(self, obj: int, opcode: int, args: bytes = b"", fds: Sequence[int] = ()) -> None:
+        msg = struct.pack("=II", obj, (8 + len(args)) << 16 | opcode) + args
+        if fds:
+            anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack(f"={len(fds)}i", *fds))]
+            self.sock.sendmsg([msg], anc)
+        else:
+            self.sock.sendall(msg)
 
     def new_id(self) -> int:
         self.next_id += 1
@@ -52,6 +71,30 @@ class Connection:
         self.send(self.registry, 0, struct.pack("=I", self.globals[interface]) + self.string(interface)
                   + struct.pack("=II", 1, new))
         return new
+
+    def bind_version(self, interface: str, version: int = 1, name: int | None = None) -> tuple[int, int]:
+        """Bind `interface` up to `version` (capped at the compositor's advertised version).
+        If `name` is given, bind that specific global instance (useful for multiple wl_output)."""
+        for iface, gname, avail in self.global_list:
+            if iface == interface and (name is None or gname == name):
+                bound = min(version, avail)
+                new = self.new_id()
+                self.send(self.registry, 0, struct.pack("=I", gname) + self.string(interface)
+                          + struct.pack("=II", bound, new))
+                return new, bound
+        raise KeyError(interface if name is None else f"{interface}#{name}")
+
+    def close(self) -> None:
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds.clear()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
     # ---- receiving ----
     def pump(self) -> None:
@@ -71,15 +114,41 @@ class Connection:
             args, self.buf = self.buf[8:size], self.buf[size:]
             self._dispatch(obj, word & 0xffff, args)
 
+    def on_global_remove(self, name: int) -> None:
+        """Hook invoked when wl_registry.global_remove arrives."""
+
+    def dispatch_pending(self, timeout: float = 0.0) -> bool:
+        """Pump available messages once if readable within `timeout` seconds."""
+        r, _, _ = select.select([self.sock], [], [], max(0.0, timeout))
+        if not r:
+            return False
+        self.pump()
+        return True
+
     def _dispatch(self, obj: int, opcode: int, args: bytes) -> None:
         if obj == 1:
             if opcode == 0:  # wl_display.error
-                n = struct.unpack_from("=I", args, 8)[0]
-                raise Refused("the compositor refused: " + args[12:12 + max(n - 1, 0)].decode(errors="replace"))
+                if len(args) >= 12:
+                    n = struct.unpack_from("=I", args, 8)[0]
+                    msg = args[12:12 + max(n - 1, 0)].decode(errors="replace")
+                else:
+                    msg = f"error ({args.hex()})"
+                raise Refused("the compositor refused: " + msg)
         elif obj == self.registry:
-            if opcode == 0:
-                name, n = struct.unpack_from("=II", args)
-                self.globals.setdefault(args[8:8 + n - 1].decode(errors="replace"), name)
+            if opcode == 0 and len(args) >= 8:
+                name = struct.unpack_from("=I", args, 0)[0]
+                iface, off = self.unpack_string(args, 4)
+                ver = struct.unpack_from("=I", args, off)[0] if off + 4 <= len(args) else 1
+                self.globals.setdefault(iface, name)
+                self.global_list.append((iface, name, ver))
+            elif opcode == 1 and len(args) >= 4:  # wl_registry.global_remove
+                name = struct.unpack_from("=I", args, 0)[0]
+                self.global_list = [g for g in self.global_list if g[1] != name]
+                new_globals: dict[str, int] = {}
+                for iface, gname, _ in self.global_list:
+                    new_globals.setdefault(iface, gname)
+                self.globals = new_globals
+                self.on_global_remove(name)
         elif obj in self.callbacks:
             self.callbacks.discard(obj)
             self.synced = obj
