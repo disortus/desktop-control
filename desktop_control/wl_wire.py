@@ -50,15 +50,24 @@ class Connection:
 
     @staticmethod
     def unpack_string(args: bytes, offset: int = 0) -> tuple[str, int]:
+        if offset + 4 > len(args):
+            raise Refused("truncated Wayland string length")
         n = struct.unpack_from("=I", args, offset)[0]
+        if offset + 4 + n > len(args):
+            raise Refused("truncated Wayland string payload")
         end = offset + 4 + max(n - 1, 0)
         return args[offset + 4:end].decode(errors="replace"), offset + 4 + ((n + 3) & ~3)
 
     def send(self, obj: int, opcode: int, args: bytes = b"", fds: Sequence[int] = ()) -> None:
-        msg = struct.pack("=II", obj, (8 + len(args)) << 16 | opcode) + args
+        size = 8 + len(args)
+        if size > 0xFFFF:
+            raise ValueError(f"Wayland message too large ({size} bytes)")
+        msg = struct.pack("=II", obj, size << 16 | opcode) + args
         if fds:
             anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack(f"={len(fds)}i", *fds))]
-            self.sock.sendmsg([msg], anc)
+            sent = self.sock.sendmsg([msg], anc)
+            if sent < len(msg):
+                self.sock.sendall(msg[sent:])
         else:
             self.sock.sendall(msg)
 
@@ -163,5 +172,5 @@ class Connection:
         cb = self.new_id()
         self.callbacks.add(cb)
         self.send(1, 0, struct.pack("=I", cb))
-        while self.synced != cb:
+        while cb in self.callbacks:
             self.pump()

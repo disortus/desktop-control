@@ -53,6 +53,7 @@ class WlClipOwner(ClipOwner):
 
 MAX_WRITERS = 16
 WRITE_TIMEOUT = 2.0
+MAX_READ_BYTES = 16 * 1024 * 1024  # 16 MiB cap so a huge copied binary cannot exhaust memory
 _writer_sem = threading.Semaphore(MAX_WRITERS)
 
 
@@ -116,6 +117,7 @@ class Client(Connection):
                 _writer_sem.release()
         t = threading.Thread(target=write, daemon=True)
         t.start()
+        self.writers = [w for w in self.writers if w.is_alive()]
         self.writers.append(t)
 
     def own(self) -> None:
@@ -211,9 +213,9 @@ def data_control_read(mime: str, primary: bool = False, timeout: float = 2.0) ->
             c.send(offer, 0, c.string(mime), fds=[w_fd])  # receive(mime_type, fd)
             os.close(w_fd)
             w_fd = -1
-            c.send(1, 0, struct.pack("=I", c.new_id()))  # flush request to compositor
             os.set_blocking(r_fd, False)
             chunks: list[bytes] = []
+            total = 0
             deadline = time.monotonic() + timeout
             while True:
                 rem = deadline - time.monotonic()
@@ -228,6 +230,9 @@ def data_control_read(mime: str, primary: bool = False, timeout: float = 2.0) ->
                     continue
                 if not data:
                     break
+                total += len(data)
+                if total > MAX_READ_BYTES:
+                    raise Refused(f"clipboard content exceeds {MAX_READ_BYTES} bytes")
                 chunks.append(data)
             return b"".join(chunks)
         finally:
@@ -264,9 +269,10 @@ def serve() -> None:
         c.own()
         print("ready", flush=True)
         while not c.lost:
-            if c.sock in (ready := select.select([c.sock, 0], [], [])[0]):
+            ready = select.select([c.sock, 0], [], [])[0]
+            if c.sock in ready:
                 c.pump()
-            elif 0 in ready:
+            if 0 in ready and not c.lost:
                 asked = os.read(0, 4096)
                 if not asked:
                     break

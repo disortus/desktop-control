@@ -47,10 +47,10 @@ class VirtualPointer:
             self._c.send(manager, 0, struct.pack("=II", seat, self._ptr))
             self._c.roundtrip()
         except (Refused, OSError) as e:
-            self._c.sock.close()
+            self._c.close()
             raise PointerError(f"no virtual mouse: {e}")
         except Unsupported:
-            self._c.sock.close()
+            self._c.close()
             raise
 
     @staticmethod
@@ -77,7 +77,7 @@ class VirtualPointer:
             if self.held:
                 time.sleep(0.05)  # a closed connection drops what the compositor has not read yet
             self.closed = True
-            self._c.sock.close()
+            self._c.close()
 
     def _send_release(self) -> None:
         try:
@@ -121,6 +121,6 @@ class VirtualPointer:
         finally:
             self.held.clear()
             self.closed = True
-            self._c.sock.close()
+            self._c.close()
             if got:
                 self._lock.release()
