@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import select
 import struct
 import threading
 import time
@@ -29,7 +30,6 @@ UI_SET_EVBIT = _ioc(_IOC_WRITE, _UINPUT_BASE, 100, 4)
 UI_SET_KEYBIT = _ioc(_IOC_WRITE, _UINPUT_BASE, 101, 4)
 UI_SET_RELBIT = _ioc(_IOC_WRITE, _UINPUT_BASE, 102, 4)
 UI_SET_ABSBIT = _ioc(_IOC_WRITE, _UINPUT_BASE, 103, 4)
-UI_SET_PROPBIT = _ioc(_IOC_WRITE, _UINPUT_BASE, 110, 4)
 
 # linux/input-event-codes.h
 EV_SYN = 0x00
@@ -143,10 +143,22 @@ class UInputDevice:
     @staticmethod
     def _emit(fd: int, *events: tuple[int, int, int]) -> None:
         buf = b"".join(pack_event(t, c, v) for t, c, v in events) + pack_event(EV_SYN, SYN_REPORT, 0)
-        try:
-            os.write(fd, buf)
-        except OSError as e:
-            raise UInputError(f"uinput write failed: {e}")
+        view = memoryview(buf)
+        deadline = time.monotonic() + 1.0
+        while view:
+            try:
+                wrote = os.write(fd, view)
+            except BlockingIOError:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise UInputError("uinput write timed out (EAGAIN)")
+                select.select([], [fd], [], rem)
+                continue
+            except OSError as e:
+                raise UInputError(f"uinput write failed: {e}")
+            if wrote <= 0:
+                raise UInputError("uinput write returned 0 bytes")
+            view = view[wrote:]
 
     def move(self, x: int, y: int, root: dict) -> None:
         ax, ay = abs_coords(x, y, root)
@@ -166,7 +178,7 @@ class UInputDevice:
             if not down:
                 self._held_buttons.discard(name)
 
-    def click(self, name: str, count: int = 1) -> None:
+    def click(self, name: str, count: int = 1, check_stop=None) -> None:
         code = BUTTONS.get(name)
         if code is None:
             raise UInputError(f"unknown button {name!r}")
@@ -175,11 +187,13 @@ class UInputDevice:
             for i in range(max(1, min(count, 3))):
                 if i:
                     time.sleep(0.05)
+                if check_stop is not None:
+                    check_stop()
                 self._emit(fd, (EV_KEY, code, 1))
                 time.sleep(0.02)
                 self._emit(fd, (EV_KEY, code, 0))
 
-    def scroll(self, direction: str, notches: int) -> None:
+    def scroll(self, direction: str, notches: int, check_stop=None) -> None:
         spec = {"up": (REL_WHEEL, 1), "down": (REL_WHEEL, -1),
                 "left": (REL_HWHEEL, -1), "right": (REL_HWHEEL, 1)}.get(direction)
         if spec is None:
@@ -188,6 +202,8 @@ class UInputDevice:
         with self._lock:
             fd = self._ensure_pointer()
             for _ in range(max(1, min(notches, 30))):
+                if check_stop is not None:
+                    check_stop()
                 self._emit(fd, (EV_REL, code, value))
                 time.sleep(0.02)
 
@@ -217,7 +233,8 @@ class UInputDevice:
                 self._held_keys.discard(c)
 
     def release_all(self) -> None:
-        with self._lock:
+        got = self._lock.acquire(timeout=0.3)
+        try:
             if self._ptr_fd is not None and self._held_buttons:
                 for name in sorted(self._held_buttons):
                     try:
@@ -232,6 +249,9 @@ class UInputDevice:
                     except UInputError:
                         pass
                 self._held_keys.clear()
+        finally:
+            if got:
+                self._lock.release()
 
     def close(self) -> None:
         self.release_all()

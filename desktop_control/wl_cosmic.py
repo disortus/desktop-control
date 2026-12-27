@@ -452,6 +452,10 @@ class CosmicTracker:
         self._closed = False
         self._error: str = ""
         self._origins: dict[int, tuple[int, int]] = {}
+        self._by_xid: dict[int, int] = {}
+        self._xdg_origins: set[int] = set()
+        self._out_names: dict[int, int] = {}  # wl_output global_name -> oid
+        self._xdg_mgr = 0
         self._ext: dict[int, dict] = {}
         self._cosmic_to_ext: dict[int, int] = {}
         self._cid_map: dict[str, int] = {}
@@ -462,16 +466,43 @@ class CosmicTracker:
 
     def start(self) -> None:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._ready.clear()
-            self._stop_ev.clear()
-            self._closed = False
-            self._thread = threading.Thread(target=self._run, daemon=True)
-            self._thread.start()
+            already = self._thread is not None and self._thread.is_alive()
+            if not already:
+                self._ready.clear()
+                self._stop_ev.clear()
+                self._closed = False
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
         self._ready.wait(timeout=self._conn_timeout)
         if self._error and not self._snapshot and self._c is None:
             raise CosmicUnsupported(self._error)
+
+    def _bind_outputs(self, c: _Client) -> tuple[dict[int, tuple[int, int]], dict[int, int], set[int], dict[int, int], int]:
+        out_globals = [(gname, avail) for iface, gname, avail in c.global_list if iface == "wl_output"]
+        xdg_mgr = c.bind_version(XDG_OUTPUT_MGR, 3)[0] if XDG_OUTPUT_MGR in c.globals else 0
+        origins: dict[int, tuple[int, int]] = {}
+        by_xid: dict[int, int] = {}
+        xdg_origins: set[int] = set()
+        out_names: dict[int, int] = {}
+        for gname, _ in out_globals:
+            oid, _ = c.bind_version("wl_output", 4, name=gname)
+            origins[oid] = (0, 0)
+            out_names[gname] = oid
+            if xdg_mgr:
+                xid = c.new_id()
+                c.send(xdg_mgr, 1, struct.pack("=II", xid, oid))
+                by_xid[xid] = oid
+        if origins:
+            c.roundtrip()
+            for obj, op, args in c.events:
+                if obj in origins and op == 0 and len(args) >= 8 and obj not in xdg_origins:
+                    origins[obj] = struct.unpack_from("=ii", args, 0)
+                elif obj in by_xid and op == 0 and len(args) >= 8:
+                    oid = by_xid[obj]
+                    origins[oid] = struct.unpack_from("=ii", args, 0)
+                    xdg_origins.add(oid)
+            c.events.clear()
+        return origins, by_xid, xdg_origins, out_names, xdg_mgr
 
     def _connect(self) -> _Client:
         c = _Client(self._conn_timeout)
@@ -482,14 +513,16 @@ class CosmicTracker:
         if info_avail < 2:
             c.close()
             raise CosmicUnsupported(f"{COSMIC_INFO} v{info_avail} < 2")
-        origins = _output_origins(c)
+        origins, by_xid, xdg_origins, out_names, xdg_mgr = self._bind_outputs(c)
         flist, _ = c.bind_version(EXT_TOPLEVEL_LIST, 1)
         cinfo, _ = c.bind_version(COSMIC_INFO, 3)
         mgr = c.bind_version(COSMIC_MANAGER, 4)[0] if COSMIC_MANAGER in c.globals else 0
         seat = c.bind_version("wl_seat", 5)[0] if "wl_seat" in c.globals else 0
+        c.on_global_remove = lambda gname: self._on_global_remove(gname)
         c.roundtrip()
         with self._lock:
-            self._origins = origins
+            self._origins, self._by_xid, self._xdg_origins = origins, by_xid, xdg_origins
+            self._out_names, self._xdg_mgr = out_names, xdg_mgr
             self._flist, self._cinfo, self._mgr, self._seat = flist, cinfo, mgr, seat
             self._ext.clear()
             self._cosmic_to_ext.clear()
@@ -510,11 +543,21 @@ class CosmicTracker:
         c.sock.settimeout(None)
         return c
 
+    def _on_global_remove(self, gname: int) -> None:
+        with self._lock:
+            oid = self._out_names.pop(gname, None)
+            if oid is not None:
+                self._origins.pop(oid, None)
+                self._xdg_origins.discard(oid)
+                self._by_xid = {x: o for x, o in self._by_xid.items() if o != oid}
+
     def _rebuild_snapshot_locked(self) -> None:
         rows: list[dict] = []
         cid_map: dict[str, int] = {}
         for h in self._ext.values():
             if h["closed"] or not h["id"]:
+                continue
+            if not h["done"] and h["geom"] is None:
                 continue
             geom = h["geom"]
             if geom is not None:
@@ -545,7 +588,24 @@ class CosmicTracker:
 
     def _handle_events(self, c: _Client) -> None:
         new_ext: list[int] = []
+        closed_ext: list[int] = []
         with self._lock:
+            # Bind any hotplugged wl_output globals announced after initial _connect()
+            for iface, gname, _ in c.global_list:
+                if iface == "wl_output" and gname not in self._out_names:
+                    try:
+                        oid, _ = c.bind_version("wl_output", 4, name=gname)
+                    except (KeyError, OSError):
+                        continue
+                    self._origins[oid] = (0, 0)
+                    self._out_names[gname] = oid
+                    if self._xdg_mgr:
+                        xid = c.new_id()
+                        try:
+                            c.send(self._xdg_mgr, 1, struct.pack("=II", xid, oid))
+                            self._by_xid[xid] = oid
+                        except OSError:
+                            pass
             for obj, op, args in c.events:
                 if obj == self._flist and op == 0 and len(args) >= 4:
                     hid = struct.unpack_from("=I", args, 0)[0]
@@ -577,23 +637,58 @@ class CosmicTracker:
                     h = self._ext[obj]
                     if op == 0:
                         h["closed"] = True
+                        closed_ext.append(obj)
                     elif op == 1:
                         h["done"] = True
                     elif op == 2 and len(args) >= 4:
-                        h["title"], _ = c.unpack_string(args, 0)
+                        try:
+                            h["title"], _ = c.unpack_string(args, 0)
+                        except Refused:
+                            pass
                     elif op == 3 and len(args) >= 4:
-                        h["app"], _ = c.unpack_string(args, 0)
+                        try:
+                            h["app"], _ = c.unpack_string(args, 0)
+                        except Refused:
+                            pass
                     elif op == 4 and len(args) >= 4:
-                        h["id"], _ = c.unpack_string(args, 0)
-                elif obj in self._origins and op == 0 and len(args) >= 8:
+                        try:
+                            h["id"], _ = c.unpack_string(args, 0)
+                        except Refused:
+                            pass
+                elif obj in self._by_xid and op == 0 and len(args) >= 8:
+                    oid = self._by_xid[obj]
+                    self._origins[oid] = struct.unpack_from("=ii", args, 0)
+                    self._xdg_origins.add(oid)
+                elif obj in self._origins and op == 0 and len(args) >= 8 and obj not in self._xdg_origins:
                     self._origins[obj] = struct.unpack_from("=ii", args, 0)
             c.events.clear()
             for hid in new_ext:
+                h = self._ext.get(hid)
+                if h is None or h["closed"]:
+                    continue
                 cid = c.new_id()
-                c.send(self._cinfo, 1, struct.pack("=II", cid, hid))
-                self._ext[hid]["cosmic_id"] = cid
-                self._ext[hid]["done"] = False  # wait for the post-get_cosmic_toplevel done with state/geometry
+                try:
+                    c.send(self._cinfo, 1, struct.pack("=II", cid, hid))
+                except OSError:
+                    continue
+                h["cosmic_id"] = cid
+                h["done"] = False  # wait for the post-get_cosmic_toplevel done with state/geometry
                 self._cosmic_to_ext[cid] = hid
+            for hid in closed_ext:
+                h = self._ext.pop(hid, None)
+                if h is None:
+                    continue
+                cid = h.get("cosmic_id")
+                if cid is not None:
+                    self._cosmic_to_ext.pop(cid, None)
+                    try:
+                        c.send(cid, 0)  # zcosmic_toplevel_handle_v1.destroy
+                    except OSError:
+                        pass
+                try:
+                    c.send(hid, 0)  # ext_foreign_toplevel_handle_v1.destroy
+                except OSError:
+                    pass
             self._rebuild_snapshot_locked()
 
     def _run(self) -> None:
@@ -646,12 +741,15 @@ class CosmicTracker:
             cid = self._cid_map.get(str(wid))
             if cid is None:
                 raise CosmicError(f"window {wid!r} not found")
-            if action == "activate":
-                if not self._seat:
-                    raise CosmicUnsupported("missing wl_seat")
-                c.send(self._mgr, op, struct.pack("=II", cid, self._seat))
-            else:
-                c.send(self._mgr, op, struct.pack("=I", cid))
+            try:
+                if action == "activate":
+                    if not self._seat:
+                        raise CosmicUnsupported("missing wl_seat")
+                    c.send(self._mgr, op, struct.pack("=II", cid, self._seat))
+                else:
+                    c.send(self._mgr, op, struct.pack("=I", cid))
+            except OSError as e:
+                raise CosmicError(f"window {action} failed: {e}")
 
     def stop(self) -> None:
         if self._closed:

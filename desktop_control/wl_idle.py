@@ -41,10 +41,10 @@ class IdleTrackerState:
         self.seen_event = True
         self.is_idle = False
 
-    def idle_ms(self) -> int:
+    def idle_ms(self) -> int | None:
         now = self._clock()
         if not self.seen_event:
-            return min(self.timeout_ms, max(0, round((now - self.started) * 1000)))
+            return None  # unknown before the first idled/resumed event (avoids false "human active" on startup)
         if self.is_idle:
             return max(self.timeout_ms, round((now - self.idle_since) * 1000))
         return 0
@@ -122,4 +122,5 @@ class WaylandIdle(Connection):
         except OSError:
             pass
         self._thread.join(timeout=0.5)
-        self._close_fds()
+        if not self._thread.is_alive():
+            self._close_fds()
