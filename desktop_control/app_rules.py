@@ -33,14 +33,36 @@ WAYS_OUT_MAC = {frozenset(c.split("+")) for c in ("super+Tab", "super+shift+Tab"
 _EXT = re.compile(r"\.(exe|app|desktop|appimage)$")
 
 
+def _norm_token(s: str) -> str:
+    return re.sub(r"[-_\s]+", "", s)
+
+
 def app_names(app: str) -> set[str]:
-    """What an app may be called in the lists: its whole name and its parts between dots."""
-    a = _EXT.sub("", app.strip().casefold())
-    return {a, app.strip().casefold(), *a.split(".")} - {""}
+    """What an app may be called in the lists: its whole name, its parts between dots, and
+    hyphen/underscore-normalized forms (so com.system76.CosmicFiles matches cosmic-files, while
+    skate still does not match kate)."""
+    raw = app.strip().casefold()
+    a = _EXT.sub("", raw)
+    parts = a.split(".")
+    out = {a, raw, *parts}
+    out.add(_norm_token(a))
+    out.update(_norm_token(p) for p in parts)
+    return out - {""}
 
 
 def read_list(value: str) -> frozenset[str]:
-    return frozenset(_EXT.sub("", n.strip().casefold()) for n in value.split(",")) - {""}
+    out = set()
+    for n in value.split(","):
+        s = _EXT.sub("", n.strip().casefold())
+        if s:
+            out.add(s)
+            out.add(_norm_token(s))
+            if "." in s:  # reverse-DNS deny entry (e.g. com.system76.CosmicFiles) also matches cosmic-files
+                last = s.rsplit(".", 1)[-1]
+                if len(last) >= 2:
+                    out.add(last)
+                    out.add(_norm_token(last))
+    return frozenset(out - {""})
 
 
 def way_out(combo: str, mac: bool) -> bool:
@@ -104,15 +126,56 @@ class AppRules:
         apps = {w["id"]: w["app"] for w in rows}
         return [(box, apps[i]) for i, box in boxes], known
 
+    @staticmethod
+    def _clip_segment(a: tuple[int, int], b: tuple[int, int],
+                      box: tuple[int, int, int, int]) -> tuple[float, float] | None:
+        """Liang-Barsky clip of segment a->b against half-open box [x0, x1) x [y0, y1)."""
+        x0, y0, x1, y1 = box
+        if x1 <= x0 or y1 <= y0:
+            return None
+        # Pixel centres live on [x0, x1-1] x [y0, y1-1] for discrete endpoints; use [x0, x1 - eps]
+        # via exact integer-friendly slab bounds with exclusive upper edge.
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        t0, t1 = 0.0, 1.0
+        for p, q in ((-dx, a[0] - x0), (dx, (x1 - 1) - a[0]), (-dy, a[1] - y0), (dy, (y1 - 1) - a[1])):
+            if p == 0:
+                if q < 0:
+                    return None
+            else:
+                r = q / p
+                if p < 0:
+                    if r > t1:
+                        return None
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return None
+                    if r < t1:
+                        t1 = r
+        return (t0, t1)
+
     def check_path(self, a: tuple[int, int], b: tuple[int, int]) -> None:
-        """Refuse unless the pointer may go straight from a to b: every pixel of the way counts."""
+        """Refuse unless the pointer may go straight from a to b (analytic O(W log W) Liang-Barsky)."""
         if not self.on:
             return
         wins, known = self.scene()
-        n = max(abs(b[0] - a[0]), abs(b[1] - a[1]), 1)
-        for i in range(n + 1) if a != b else (0,):
-            x, y = a[0] + (b[0] - a[0]) * i // n, a[1] + (b[1] - a[1]) * i // n
-            here = [app for (x0, y0, x1, y1), app in wins if x0 <= x < x1 and y0 <= y < y1]
+        intervals: list[tuple[float, float, int]] = []
+        cuts: set[float] = {0.0, 1.0}
+        for idx, (box, _app) in enumerate(wins):
+            seg = self._clip_segment(a, b, box)
+            if seg is not None:
+                t0, t1 = seg
+                intervals.append((t0, t1, idx))
+                cuts.add(t0)
+                cuts.add(t1)
+        pts = sorted(cuts)
+        samples: list[float] = list(pts)
+        for p0, p1 in zip(pts, pts[1:]):
+            if p1 - p0 > 1e-12:
+                samples.append((p0 + p1) * 0.5)
+        for t in samples:
+            here = [wins[idx][1] for t0, t1, idx in intervals if t0 - 1e-12 <= t <= t1 + 1e-12]
             for app in here[-1:] if known else here:
                 if not self.allowed(app):
                     raise self.refusal(app)
@@ -170,6 +233,9 @@ class AppRules:
         else:
             i = next(iter(desktop_entry.find_ids(app)), None) if linux else None
             names = {i} if i else said - ({app} if re.search(r"\s.*[./\\]", app) else set())  # not from the arguments
+            if linux and argv:
+                for eid in desktop_entry.find_ids_by_exec(os.path.basename(argv[0])):
+                    names.add(eid)
         if i and linux:
             names.add(os.path.basename(desktop_entry.desktop_program(desktop_entry.exec_for(i) or [])))
         names.discard("")

@@ -111,6 +111,25 @@ def find_ids(query: str) -> list[str]:
     return sorted(exact, key=len) + sorted(fuzzy, key=lambda i: (len(i), i))
 
 
+def find_ids_by_exec(program: str) -> list[str]:
+    """Desktop ids (non-Hidden) whose Exec program basename matches `program` case-insensitively."""
+    want = os.path.basename(program.strip()).lower()
+    if not want:
+        return []
+    hits = []
+    for did, path in _all_entries().items():
+        entry = parse_entry(path)
+        if _true(entry, "Hidden"):
+            continue
+        line = entry.get("Exec")
+        if not line:
+            continue
+        prog = desktop_program(parse_exec(line))
+        if prog and os.path.basename(prog).lower() == want:
+            hits.append(did)
+    return sorted(hits, key=lambda i: (len(i), i))
+
+
 def parse_exec(line: str) -> list[str]:
     """Exec value -> argv, never through a shell: quoting undone, field codes (%f %U %i ...) dropped,
     "%%" turned into "%". Broken quoting falls back to splitting on whitespace."""
