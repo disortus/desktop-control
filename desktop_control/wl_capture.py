@@ -44,7 +44,8 @@ def _raw_mode(fmt: int) -> str:
 
 
 def apply_transform(img: Image.Image, transform: int) -> Image.Image:
-    """Undo a wl_output transform (0..7) so the image is upright."""
+    """Undo a wl_output transform (0..7) so the image is upright.
+    Flipped transforms apply FLIP_LEFT_RIGHT then CCW rotation, so the inverse rotates first then flips."""
     t = transform & 7
     if t == 0:
         return img
@@ -57,10 +58,31 @@ def apply_transform(img: Image.Image, transform: int) -> Image.Image:
     if t == 4:
         return img.transpose(Image.FLIP_LEFT_RIGHT)
     if t == 5:
-        return img.transpose(Image.FLIP_LEFT_RIGHT).transpose(Image.ROTATE_270)
+        return img.transpose(Image.ROTATE_270).transpose(Image.FLIP_LEFT_RIGHT)
     if t == 6:
-        return img.transpose(Image.FLIP_LEFT_RIGHT).transpose(Image.ROTATE_180)
-    return img.transpose(Image.FLIP_LEFT_RIGHT).transpose(Image.ROTATE_90)
+        return img.transpose(Image.ROTATE_180).transpose(Image.FLIP_LEFT_RIGHT)
+    return img.transpose(Image.ROTATE_90).transpose(Image.FLIP_LEFT_RIGHT)
+
+
+def untransform_point(px: int, py: int, bw: int, bh: int, transform: int) -> tuple[int, int, int, int]:
+    """Undo a wl_output transform (0..7) on a point inside a (bw, bh) buffer.
+    Returns (ux, uy, uw, uh) in upright buffer pixel coordinates."""
+    t = transform & 7
+    if t == 0:
+        return px, py, bw, bh
+    if t == 1:
+        return bh - 1 - py, px, bh, bw
+    if t == 2:
+        return bw - 1 - px, bh - 1 - py, bw, bh
+    if t == 3:
+        return py, bw - 1 - px, bh, bw
+    if t == 4:
+        return bw - 1 - px, py, bw, bh
+    if t == 5:
+        return py, px, bh, bw
+    if t == 6:
+        return px, bh - 1 - py, bw, bh
+    return bh - 1 - py, bw - 1 - px, bh, bw
 
 
 def shm_to_image(buf: bytes | bytearray | memoryview | mmap.mmap, width: int, height: int,
@@ -72,12 +94,18 @@ def shm_to_image(buf: bytes | bytearray | memoryview | mmap.mmap, width: int, he
     return apply_transform(img, transform)
 
 
-def cursor_to_logical(px: int, py: int, out: dict, buf_size: tuple[int, int] | None = None) -> tuple[int, int]:
-    """Map a cursor_session position on `out` into global logical desktop coordinates."""
+def cursor_to_logical(px: int, py: int, out: dict, buf_size: tuple[int, int] | None = None,
+                      transform: int = 0) -> tuple[int, int]:
+    """Map a cursor_session position on `out` (in transformed buffer pixels) into global logical coordinates."""
     lw, lh = out["width"], out["height"]
-    if buf_size and buf_size[0] > 0 and buf_size[1] > 0 and (buf_size[0] != lw or buf_size[1] != lh):
-        px = round(px * lw / buf_size[0])
-        py = round(py * lh / buf_size[1])
+    if buf_size and buf_size[0] > 0 and buf_size[1] > 0:
+        bw, bh = buf_size
+        px, py, uw, uh = untransform_point(px, py, bw, bh, transform)
+        if uw != lw or uh != lh:
+            px = round(px * lw / uw)
+            py = round(py * lh / uh)
+    elif transform & 7:
+        px, py, _, _ = untransform_point(px, py, lw, lh, transform)
     return out["left"] + px, out["top"] + py
 
 
@@ -117,9 +145,15 @@ def _query_outputs(c: _Client) -> list[dict]:
     for obj, op, args in c.events:
         if obj in by_oid:
             info = by_oid[obj]
-            if op == 0 and len(args) >= 24:  # wl_output.geometry
+            if op == 0 and len(args) >= 24:  # wl_output.geometry(x, y, pw, ph, subpixel, make, model, transform)
                 info["left_fb"], info["top_fb"] = struct.unpack_from("=ii", args, 0)
-                info["transform"] = struct.unpack_from("=i", args, 20)[0]
+                try:
+                    _, off = c.unpack_string(args, 20)  # make
+                    _, off = c.unpack_string(args, off)  # model
+                    if off + 4 <= len(args):
+                        info["transform"] = struct.unpack_from("=i", args, off)[0]
+                except Refused:
+                    pass
             elif op == 1 and len(args) >= 12:  # wl_output.mode
                 flags, w, h = struct.unpack_from("=Iii", args, 0)
                 if flags & 1:  # WL_OUTPUT_MODE_CURRENT
@@ -177,8 +211,10 @@ def _capture_output(c: _Client, cap_mgr: int, src_mgr: int, shm_id: int, out_inf
     done = False
     stopped = False
     while not done and not stopped:
-        if time.monotonic() >= deadline:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
             raise CaptureError("timed out waiting for capture session constraints")
+        c.sock.settimeout(max(0.05, rem))
         c.pump()
         for obj, op, args in c.events:
             if obj == sess_id:
@@ -218,8 +254,10 @@ def _capture_output(c: _Client, cap_mgr: int, src_mgr: int, shm_id: int, out_inf
         failed: int | None = None
         transform = 0
         while not ready and failed is None:
-            if time.monotonic() >= deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 raise CaptureError("timed out waiting for captured frame")
+            c.sock.settimeout(max(0.05, rem))
             c.pump()
             for obj, op, args in c.events:
                 if obj == frame_id:
@@ -368,14 +406,22 @@ def cursor_position(timeout: float = 1.5) -> tuple[int, int] | None:
                     elif op == 2 and len(args) >= 8:
                         state[obj]["pos"] = struct.unpack_from("=ii", args, 0)
             c.events.clear()
+            fallback = None
             for csess, st in state.items():
                 if st["entered"] and st["pos"] is not None:
                     o = sessions[csess]
                     bsz = _buf_sizes.get(o["global_name"])
                     if bsz is None and o["phys_w"] > 0 and o["phys_h"] > 0:
-                        bw, bh = (o["phys_h"], o["phys_w"]) if (o["transform"] & 1) else (o["phys_w"], o["phys_h"])
-                        bsz = (bw, bh)
-                    return cursor_to_logical(st["pos"][0], st["pos"][1], o, bsz)
+                        bsz = (o["phys_w"], o["phys_h"])
+                    px, py = st["pos"]
+                    bw, bh = bsz if bsz else (o["width"], o["height"])
+                    pt = cursor_to_logical(px, py, o, bsz, transform=o["transform"])
+                    if 0 <= px < bw and 0 <= py < bh:
+                        return pt
+                    if fallback is None:
+                        fallback = pt
+            if fallback is not None:
+                return fallback
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None
