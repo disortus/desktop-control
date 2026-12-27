@@ -110,6 +110,12 @@ class Motion:
         self.dst = (x, y)
         self._fly(src, v, t)
 
+    def put(self, x: float, y: float, t: float) -> None:
+        """Be at this point now: the hand holds something there."""
+        self.src, self.dst, self.v, self.lands = (x, y), (x, y), (0.0, 0.0), -math.inf
+        if self.visible:
+            self.points.append((t, (x, y)))
+
     def click(self, t: float) -> None:
         if self.visible:
             self.clicked = max(t, self.lands)
@@ -618,6 +624,8 @@ def main() -> None:
             back[0] = 0
         if cmd == "move":
             motion.move(m["x"], m["y"], t)
+        elif cmd == "put":
+            motion.put(m["x"], m["y"], t)
         elif cmd == "fly":  # answered on arrival
             motion.show(t)
             motion.move(m["x"], m["y"], t)

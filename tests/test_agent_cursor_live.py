@@ -100,7 +100,7 @@ def test_clicks_go_through_and_a_dead_helper_does_not_stop_a_drag(window):
         real(x, y)
     be.move = move
     server.drag(200, 200, 500, 200)
-    assert [p.stdout.readline().strip() for _ in range(2)] == ["press", "release"] and len(moves) == 13
+    assert [p.stdout.readline().strip() for _ in range(2)] == ["press", "release"] and len(moves) > 13 and moves[-1] == max(moves)
 
 
 def test_the_cursor_is_no_news_for_the_other_tools(window):

@@ -68,7 +68,7 @@ class AgentCursor:
         self.answers: dict[int, bool] = {}
         self.n = 0
         self.series = self.calls = 0
-        self.hidden_now = False
+        self.hidden_now = self.carrying = False
         self.failed = False
         self.last: dict[str, dict] = {}  # the latest move and state, for a helper that starts later
 
@@ -137,7 +137,7 @@ class AgentCursor:
         obj = {"cmd": cmd, **kw}
         if cmd in ("move", "state"):
             self.last[cmd] = obj
-        elif cmd == "click":
+        elif cmd in ("click", "put"):
             self.last["move"] = {"cmd": "move", "x": kw["x"], "y": kw["y"]}
         with self.cond:
             p = self.proc if self.ready else None
@@ -166,6 +166,18 @@ class AgentCursor:
             self.send("move", x=x, y=y)
         else:
             self.ask("fly", FLY_TIMEOUT, x=x, y=y)
+
+    @contextlib.contextmanager
+    def held(self):
+        """During a drag the cursor is exactly at the pointer, not flying after it."""
+        self.carry(True)
+        try:
+            yield
+        finally:
+            self.carry(False)
+
+    def carry(self, on: bool) -> None:
+        self.carrying = on
 
     def kill(self) -> None:
         with self.cond:
@@ -273,7 +285,7 @@ class AgentCursor:
             real = getattr(be, name)
 
             def run(x, y, *a, **kw):
-                self.send(cmd, x=x, y=y)
+                self.send("put" if self.carrying and cmd == "move" else cmd, x=x, y=y)
                 return real(x, y, *a, **kw)
             return run
 

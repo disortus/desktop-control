@@ -1248,24 +1248,62 @@ def move_mouse(x: int, y: int, look: bool = False):
     return after(look, f"cursor at {x},{y}")
 
 
+_drag_clock = time.monotonic
+DRAG_SPEED = 1500  # px/s on average, where the human watches it or the way is a curve
+
+
+def follow(be, way: list[tuple[int, int]]) -> None:
+    """The pointer goes along the points, softly at both ends. By the clock: a slow backend makes fewer steps,
+    not a longer drag; but no step is longer than 40 px."""
+    legs = [math.dist(p, q) for p, q in zip(way, way[1:])]
+    total = sum(legs)
+    seconds = min(4.0, max(0.35, total / DRAG_SPEED))
+    start, done, last = _drag_clock(), 0.0, None
+    while done < total:
+        u = min(1.0, (_drag_clock() - start) / seconds)
+        done = min(max(done, total * u * u * u * (10 - 15 * u + 6 * u * u)), done + 40)
+        i, rest_of = 0, done
+        while i < len(legs) - 1 and rest_of > legs[i]:
+            rest_of -= legs[i]
+            i += 1
+        (x, y), (x2, y2), k = way[i], way[i + 1], min(1.0, rest_of / (legs[i] or 1))
+        if u >= 1 and done >= total - 1e-6:
+            done, (x, y), k = total, way[-1], 0
+        now = round(x + (x2 - x) * k), round(y + (y2 - y) * k)
+        if now != last:
+            be.move(*now)
+            last = now
+        rest(0.006)
+    rest(0.03)
+
+
 @tool(ACT)
-def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False):
-    """Drag with the left button held from (x0, y0) to (x1, y1)."""
-    check_xy((x0, y0), (x1, y1))
+def drag(x0: int, y0: int, x1: int, y1: int, look: bool = False, path: list[list[int]] | None = None):
+    """Drag with the left button held from (x0, y0) to (x1, y1).
+    path: points [x, y] to pass on the way (up to 500), to draw a curve or go around something."""
+    if path and (len(path) > 500 or any(len(p) != 2 for p in path)):
+        raise BackendError("path: up to 500 points [x, y]")
+    check_xy((x0, y0), (x1, y1), *(path or []))
     a, b = real(x0, y0), real(x1, y1)
+    way = [a, *(real(*p) for p in path or []), b]
     fly_to(*a)
     before("drag", point=(x0, y0))
     be = backend()
-    RULES.check_path(a, b)
+    for p, q in zip(way, way[1:]):
+        RULES.check_path(p, q)
     if DENY.on:
         DENY.point(be, *a)
         DENY.point(be, *b)
     be.move(*a)
     be.button("left", True)
     try:
-        for i in range(1, 13):
-            be.move(a[0] + (b[0] - a[0]) * i // 12, a[1] + (b[1] - a[1]) * i // 12)
-            rest(0.02)
+        if CURSOR.usable or path:
+            with CURSOR.held():
+                follow(be, way)
+        else:
+            for i in range(1, 13):
+                be.move(a[0] + (b[0] - a[0]) * i // 12, a[1] + (b[1] - a[1]) * i // 12)
+                rest(0.02)
     finally:
         be.button("left", False)
     return after(look, f"dragged {x0},{y0} → {x1},{y1}")
