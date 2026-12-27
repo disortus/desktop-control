@@ -106,6 +106,7 @@ def test_wl_wire_global_list_and_bind_version():
         c.bind_version("does_not_exist", 1)
 
 
+@pytest.mark.skipif(not hasattr(wl_wire.socket, "SCM_RIGHTS"), reason="SCM_RIGHTS requires POSIX")
 def test_wl_wire_send_with_fds_uses_sendmsg():
     class FakeSock:
         def __init__(self):
@@ -536,11 +537,12 @@ def test_cosmic_doctor_grim_version_and_stale_fifo(monkeypatch, tmp_path):
 
     # Stale FIFO with no reader must return None immediately (no 5s hang).
     import os
-    fifo = tmp_path / "dotool-pipe"
-    os.mkfifo(fifo)
-    monkeypatch.setenv("DOTOOL_PIPE", str(fifo))
-    monkeypatch.setattr(b, "_has", lambda tool: tool == "dotoolc")
-    assert b._dotoold_pipe() is None
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "dotool-pipe"
+        os.mkfifo(fifo)
+        monkeypatch.setenv("DOTOOL_PIPE", str(fifo))
+        monkeypatch.setattr(b, "_has", lambda tool: tool == "dotoolc")
+        assert b._dotoold_pipe() is None
 
 
 def test_cosmic_window_ids_unknown_compositor_returns_none(monkeypatch):

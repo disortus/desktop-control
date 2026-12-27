@@ -6,7 +6,10 @@ Creates two lazy virtual input devices only when first needed:
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 import os
 import select
 import struct
@@ -89,6 +92,8 @@ class UInputDevice:
         self._lock = threading.Lock()
 
     def _open_fd(self) -> int:
+        if fcntl is None or not hasattr(os, "O_NONBLOCK"):
+            raise UInputError("/dev/uinput requires Linux")
         try:
             return os.open(self._path, os.O_WRONLY | os.O_NONBLOCK)
         except OSError as e:
