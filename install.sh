@@ -31,7 +31,9 @@ if [ "$OS" = Linux ]; then
 
   if [ "$session" = wayland ]; then
     tools=(wl-copy wl-paste gtk-launch xdg-open)
-    command -v ydotool >/dev/null || command -v wtype >/dev/null || tools+=(ydotool)
+    if [[ "${XDG_CURRENT_DESKTOP:-}" != *COSMIC* ]] || [ ! -w /dev/uinput ]; then
+      command -v ydotool >/dev/null || command -v wtype >/dev/null || tools+=(ydotool)
+    fi
   else
     tools=(xdotool xclip wmctrl xprop xwininfo gtk-launch xdg-open)
   fi
@@ -43,7 +45,14 @@ if [ "$OS" = Linux ]; then
   if [ ${#missing[@]} -gt 0 ]; then
     echo "Missing: ${missing[*]}"
     echo "Install the system packages for your distro, then re-run:"
-    if [ "$session" = wayland ]; then
+    if [ "$session" = wayland ] && [[ "${XDG_CURRENT_DESKTOP:-}" == *COSMIC* ]]; then
+      echo "  Pop!_OS/COSMIC: sudo apt install wl-clipboard python3-pyatspi at-spi2-core libgtk-3-bin python3-venv   # optional: wtype gir1.2-gtklayershell-0.1"
+      echo "  Note: Ubuntu/Pop!_OS 24.04 grim (1.4) and wl-clipboard (2.2) lack ext-capture/ext-data-control; built-in Wayland clients cover both."
+      echo "  Note: apt ydotool on 24.04 is legacy 0.1.8 (no ydotoold); direct /dev/uinput or dotool is used instead."
+      echo "  Stop/unlock hotkeys: COSMIC Settings -> Keyboard -> Custom Shortcuts ->"
+      echo "    $DIR/.venv/bin/desktop-control stop   (e.g. Super+Escape)"
+      echo "    $DIR/.venv/bin/desktop-control unlock (e.g. Super+Shift+U)"
+    elif [ "$session" = wayland ]; then
       echo "  Debian/Ubuntu/Mint: sudo apt install grim wtype wl-clipboard ydotool python3-pyatspi at-spi2-core libgtk-3-bin python3-venv   # KDE: also kdotool"
       echo "  Fedora:             sudo dnf install grim wtype wl-clipboard ydotool python3-pyatspi at-spi2-core gtk3"
       echo "  Arch:               sudo pacman -S grim wtype wl-clipboard ydotool python-atspi at-spi2-core gtk3"
